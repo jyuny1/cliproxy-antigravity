@@ -1815,6 +1815,9 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		return executorResponse{}, err
 	}
 	result.ConversationID = run.session.clientID()
+	if run.stagedBytes > 0 {
+		applyPromptUsageFloor(&result.Usage, max(run.promptBytes, run.stagedBytes))
+	}
 
 	payload, err := outputFor(req).completion(req, result, search.groundingMetadata())
 	if err != nil {
@@ -2062,6 +2065,9 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		if strings.HasPrefix(final, held) || final == strings.TrimRightFunc(held, unicode.IsSpace) {
 			toolCalls, isToolCall = calls, valid
 		}
+	}
+	if run.stagedBytes > 0 {
+		applyPromptUsageFloor(&terminal.Usage, max(run.promptBytes, run.stagedBytes))
 	}
 	if isToolCall {
 		// Emit tool_calls delta chunk

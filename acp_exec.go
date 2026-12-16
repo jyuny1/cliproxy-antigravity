@@ -199,6 +199,7 @@ func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	p.fullPromptBytes = len(prompt)
 	if limit := p.cfg.MaxPromptBytes; p.cfg.MaxPromptAction == promptActionTrim && limit > 0 && len(prompt) > limit && len(attachments) == 0 {
 		// Attachments are rendered once (a URL may be single-use), so those prompts stage instead.
 		trimmed, dropped, err := trimMiddleForACP(p.chatReq, p.opts, p.cfg, limit)
@@ -206,6 +207,7 @@ func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 			return nil, nil, err
 		}
 		if dropped > 0 {
+			p.trimmed = true
 			log.Printf("cliproxy-antigravity: trimmed oversized acp prompt (%d -> %d bytes, max_prompt_bytes=%d, dropped %d of %d messages, tools=%d, model=%s)", len(prompt), len(trimmed), limit, dropped, len(p.chatReq.Messages), len(p.tools), p.opts.NativeModel)
 			prompt = trimmed
 		}
@@ -306,6 +308,7 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 		}
 		return result, 0, err
 	}
+	applyPromptUsageFloor(&result.Usage, plan.usageFloorBytes(conv))
 	plan.retainConv(conv, result.Response, toolCalls, isToolCall)
 	return result, plan.stagedBytes, nil
 }
@@ -526,6 +529,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 			return
 		}
 	}
+	applyPromptUsageFloor(&result.Usage, plan.usageFloorBytes(conv))
 	plan.retainConv(conv, fullResponse, toolCalls, isToolCall)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
 		if plan.stagedBytes > 0 {

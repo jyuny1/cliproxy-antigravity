@@ -27,6 +27,8 @@ type acpConv struct {
 	// idleTTL is how long the session may sit unused before it is closed; retainConv sets it from
 	// acp_session_idle_ttl (requests with tools) or acp_oneshot_session_ttl (tool-less turns).
 	idleTTL time.Duration
+	// staged is true once any turn in this session was staged to a file or trimmed.
+	staged bool
 }
 
 func (c *acpConv) ttl() time.Duration {
@@ -179,8 +181,10 @@ type acpPlan struct {
 	followupSaved int
 	mediaRefs     []string
 	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
-	staged      []string
-	stagedBytes int
+	staged          []string
+	stagedBytes     int
+	fullPromptBytes int
+	trimmed         bool
 }
 
 func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
@@ -369,6 +373,11 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 	} else {
 		conv.idleTTL = p.cfg.ACPSessionIdleTTL
 	}
+	// Mark the retained session as staged once any turn was staged or trimmed so subsequent
+	// reused follow-ups continue reporting a realistic prompt_tokens floor.
+	if p.stagedBytes > 0 || p.trimmed || (p.reuse != nil && conv == p.reuse && p.reuse.staged) {
+		conv.staged = true
+	}
 	if !isToolCall && strings.TrimSpace(reply) == "" {
 		// Closing the session would make the client's retry replay the whole history. Keep it for an
 		// exact retry of this turn only: a different follow-up must not continue a session that has
@@ -399,6 +408,19 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 			"scope": p.scope, "msgs": describeMessages(history)})
 	}
 	putConv(key, conv)
+}
+
+// usageFloorBytes returns the full prompt byte size to enforce as a prompt_tokens
+// floor when this turn (or its reused session) was staged or trimmed, or 0 otherwise.
+func (p *acpPlan) usageFloorBytes(conv *acpConv) int {
+	if p == nil {
+		return 0
+	}
+	reusedStaged := p.reuse != nil && conv == p.reuse && p.reuse.staged
+	if p.stagedBytes == 0 && !p.trimmed && !reusedStaged {
+		return 0
+	}
+	return max(p.fullPromptBytes, p.stagedBytes, chatRequestBytes(p.chatReq))
 }
 
 func lastAssistantIndex(messages []chatMessage) int {
