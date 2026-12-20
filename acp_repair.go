@@ -19,10 +19,20 @@ func (u *agyUsage) addTurn(next agyUsage) {
 
 // Never replay the transcript or open a fresh session. Buffer the continuation
 // until we know whether it is text, a client tool call, or another failure.
+func emptyRepairPrompt(opts agyOptions, deniedPermission bool) string {
+	if deniedPermission {
+		if opts.HasTools {
+			return "Built-in host tools are disabled in this environment and your previous permission request was denied. Do not call built-in tools. Respond directly to the client using plain text or the declared client-side <function_calls> tools from the conversation."
+		}
+		return "Built-in host tools are disabled in this environment and your previous permission request was denied. Do not call built-in tools. Provide the requested answer directly in plain text."
+	}
+	return "The previous turn ended without a reply to the client. Continue from the current state and provide the requested answer using the original response format. Do not repeat completed actions."
+}
+
 func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, result agyResult, conv *acpConv) (agyResult, *acpConv, error) {
-	const note = "The previous turn ended without a reply to the client. Continue from the current state and provide the requested answer using the original response format. Do not repeat completed actions."
 	for attempt := 1; attempt <= cfg.EmptyResponseRepairAttempts; attempt++ {
-		if strings.TrimSpace(result.Response) != "" || !result.completion.canContinue() {
+		deniedPerm := result.completion.canContinueAfterDeniedPermission(cfg.DangerouslySkipPermissions)
+		if strings.TrimSpace(result.Response) != "" || (!result.completion.canContinue() && !deniedPerm) {
 			break
 		}
 		if err := ctx.Err(); err != nil {
@@ -32,9 +42,10 @@ func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, resu
 			}
 			return result, nil, classifyAgyError(err, "")
 		}
+		note := emptyRepairPrompt(opts, deniedPerm)
 		next, session, err, _ := runACPOnce(ctx, cfg, opts, []acpPromptBlock{{"type": "text", "text": note}}, func(acpUpdate) error { return nil }, nil, conv)
 		next.Usage.addTurn(result.Usage)
-		log.Printf("cliproxy-antigravity: ACP empty response continuation attempt=%d failed=%t empty=%t", attempt, err != nil, strings.TrimSpace(next.Response) == "")
+		log.Printf("cliproxy-antigravity: ACP empty response continuation attempt=%d denied_permission=%t failed=%t empty=%t", attempt, deniedPerm, err != nil, strings.TrimSpace(next.Response) == "")
 		if err != nil {
 			return next, session, err
 		}

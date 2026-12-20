@@ -19,3 +19,25 @@ func TestEmptyCompletionEligibility(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyCompletionDeniedPermissionEligibility(t *testing.T) {
+	c := acpCompletion{stop: "end_turn", thoughtBytes: 1136, calls: 1, updates: 1, permissions: 1}
+	if !c.canContinueAfterDeniedPermission(false) {
+		t.Fatal("expected continuation when permission was denied and skipPermissions=false")
+	}
+	if c.canContinueAfterDeniedPermission(true) {
+		t.Fatal("must not continue when skipPermissions=true")
+	}
+	if (acpCompletion{stop: "end_turn", calls: 2, permissions: 1}).canContinueAfterDeniedPermission(false) {
+		t.Fatal("must not continue when unguarded tool calls exceeded permissions")
+	}
+	if (acpCompletion{stop: "end_turn", calls: 1, permissions: 0}).canContinueAfterDeniedPermission(false) {
+		t.Fatal("must not continue when no permission was requested")
+	}
+	if (acpCompletion{stop: "max_tokens", calls: 1, permissions: 1}).canContinueAfterDeniedPermission(false) {
+		t.Fatal("must not continue on non-end_turn stop reason")
+	}
+	if got := emptyRepairPrompt(agyOptions{HasTools: true}, true); got == "" || got == emptyRepairPrompt(agyOptions{HasTools: true}, false) {
+		t.Fatalf("expected dedicated denied-permission prompt, got %q", got)
+	}
+}

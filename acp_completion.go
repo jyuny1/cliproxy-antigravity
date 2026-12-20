@@ -25,6 +25,12 @@ func (c acpCompletion) canContinue() bool {
 	return c.stop == "end_turn" && c.calls == 0 && c.updates == 0 && c.permissions == 0
 }
 
+// canContinueAfterDeniedPermission reports an empty turn where built-in host
+// tool permissions were refused and no unguarded tool calls ran.
+func (c acpCompletion) canContinueAfterDeniedPermission(skipPermissions bool) bool {
+	return !skipPermissions && c.stop == "end_turn" && c.permissions > 0 && c.calls <= c.permissions
+}
+
 func (c acpCompletion) logEmpty() {
 	reason := c.stop
 	switch reason {
