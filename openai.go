@@ -853,8 +853,9 @@ var toolCallWrappers = [...]struct{ open, close string }{
 }
 
 var (
-	invokePattern    = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
-	parameterPattern = regexp.MustCompile(`^<parameter name="([^"<>]+)">`)
+	invokePattern             = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
+	parameterPattern          = regexp.MustCompile(`^<parameter name="([^"<>]+)">`)
+	shorthandParameterPattern = regexp.MustCompile(`^<([A-Za-z_][A-Za-z0-9_-]*)"?\s*>`)
 )
 
 // parseToolCalls accepts only a complete leading wrapper, and validates the whole
@@ -978,7 +979,19 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 		}
 		args := map[string]any{}
 		for !strings.HasPrefix(body, "</invoke>") {
+			shorthand := false
 			param := parameterPattern.FindStringSubmatch(body)
+			if param == nil {
+				if short := shorthandParameterPattern.FindStringSubmatch(body); short != nil {
+					k := short[1]
+					if k != "invoke" && k != "parameter" && k != "function_calls" {
+						if _, declared := propertiesByTool[name][k]; declared {
+							param = short
+							shorthand = true
+						}
+					}
+				}
+			}
 			if param == nil {
 				return nil, "invalid_parameter_tag"
 			}
@@ -993,19 +1006,40 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 			valueStart := len(text) - len(body) + len(param[0])
 			paramClose := nextToolDelimiter(text, "</parameter>", valueStart, &nextParamClose)
 			paramOpen := nextToolDelimiter(text, "<parameter ", valueStart, &nextParamOpen)
-			recovered := paramClose == len(text) || paramOpen < paramClose
-			valueEnd, restStart := paramClose, paramClose
-			if recovered {
-				// Use only the first boundary before the explicit close (or EOF).
-				// Do not look for a later boundary if validation fails.
+			var recovered bool
+			var valueEnd, restStart int
+			if shorthand {
 				invokeClose := nextToolDelimiter(text, "</invoke>", valueStart, &nextInvokeClose)
-				valueEnd = min(paramOpen, invokeClose)
-				if valueEnd >= paramClose {
+				keyCloseTag := "</" + key + ">"
+				closePos, closeLen := len(text), 0
+				if idx := strings.Index(text[valueStart:], keyCloseTag); idx >= 0 {
+					closePos = valueStart + idx
+					closeLen = len(keyCloseTag)
+				}
+				if paramClose < closePos {
+					closePos = paramClose
+					closeLen = len("</parameter>")
+				}
+				if closeLen == 0 || closePos >= invokeClose || closePos >= paramOpen {
 					return nil, "missing_parameter_close"
 				}
-				restStart = valueEnd
+				valueEnd = closePos
+				restStart = closePos + closeLen
 			} else {
-				restStart += len("</parameter>")
+				recovered = paramClose == len(text) || paramOpen < paramClose
+				valueEnd, restStart = paramClose, paramClose
+				if recovered {
+					// Use only the first boundary before the explicit close (or EOF).
+					// Do not look for a later boundary if validation fails.
+					invokeClose := nextToolDelimiter(text, "</invoke>", valueStart, &nextInvokeClose)
+					valueEnd = min(paramOpen, invokeClose)
+					if valueEnd >= paramClose {
+						return nil, "missing_parameter_close"
+					}
+					restStart = valueEnd
+				} else {
+					restStart += len("</parameter>")
+				}
 			}
 			body = strings.TrimLeftFunc(text[restStart:], unicode.IsSpace)
 			valueText := trimParameterLineBreaks(text[valueStart:valueEnd])

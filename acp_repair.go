@@ -65,7 +65,11 @@ func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, t
 			closeConvs([]*acpConv{conv})
 			return result, nil, classifyAgyError(err, "")
 		}
-		note := fmt.Sprintf("Your previous client tool call was rejected (%s). No tool was executed. Return only the corrected call(s) for the same intended action, using the original function_calls wrapper and complete invoke and parameter tags. Use only declared tools and parameters, each parameter once, with values matching the declared types. Do not add actions or explanations.", reason)
+		hint := ""
+		if reason == "invalid_parameter_tag" {
+			hint = ` Every parameter must use <parameter name="param_name">value</parameter>, never bare <param_name>...</param_name> or unnamed <parameter> tags.`
+		}
+		note := fmt.Sprintf("Your previous client tool call was rejected (%s). No tool was executed. Return only the corrected call(s) for the same intended action, using the original function_calls wrapper and complete invoke and parameter tags.%s Use only declared tools and parameters, each parameter once, with values matching the declared types. Do not add actions or explanations.", reason, hint)
 		blocks := []acpPromptBlock{{"type": "text", "text": note}}
 		start := time.Now()
 		next, session, err, _ := runACPOnce(ctx, cfg, opts, blocks, func(acpUpdate) error { return nil }, nil, conv)

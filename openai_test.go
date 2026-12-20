@@ -1806,3 +1806,59 @@ func TestDecodeToolReplyRejectsUnsafeParameterRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeToolReplyShorthandParameterTags(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"vps_read","parameters":{"properties":{"cwd":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}}}}}`)}
+	response := `<function_calls>
+<invoke name="vps_read">
+<parameter name="cwd">/home/pi/repo</parameter>
+<parameter name="path">worker/src/a.ts</parameter>
+<parameter name="offset">501</parameter>
+<limit">400</parameter>
+</invoke>
+<invoke name="vps_read">
+<cwd>/home/pi/repo</parameter>
+<path>worker/src/b.ts</path>
+<offset>70</offset>
+<limit">200</limit>
+</invoke>
+</function_calls>`
+
+	calls, ok, err := decodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != 2 {
+		t.Fatalf("expected 2 calls; ok=%v len=%d err=%v", ok, len(calls), err)
+	}
+	want := []string{
+		`{"cwd":"/home/pi/repo","limit":400,"offset":501,"path":"worker/src/a.ts"}`,
+		`{"cwd":"/home/pi/repo","limit":200,"offset":70,"path":"worker/src/b.ts"}`,
+	}
+	for i, w := range want {
+		if calls[i].Function.Name != "vps_read" || calls[i].Function.Arguments != w {
+			t.Fatalf("call %d: name=%q args=%s; want vps_read %s", i, calls[i].Function.Name, calls[i].Function.Arguments, w)
+		}
+	}
+}
+
+func TestDecodeToolReplyRejectsUnsafeShorthandParameterTags(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"vps_read","parameters":{"properties":{"cwd":{"type":"string"},"limit":{"type":"integer"}}}}}`)}
+	start := `<function_calls><invoke name="vps_read">`
+	end := `</invoke></function_calls>`
+	for _, tc := range []struct{ name, params, reason string }{
+		{"undeclared shorthand", `<parameter_seconds></parameter_seconds>`, "invalid_parameter_tag"},
+		{"unnamed parameter", `<parameter>/home/pi</parameter>`, "invalid_parameter_tag"},
+		{"duplicate via shorthand", `<parameter name="limit">10</parameter><limit>20</limit>`, "duplicate_parameter"},
+		{"unclosed shorthand", `<limit>400`, "missing_parameter_close"},
+		{"wrong type shorthand", `<limit>not_a_number</limit>`, "invalid_parameter_value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := start + tc.params + end
+			if _, reason := parseToolCallsWithReason(response, tools, toolNamesFromSpecs(tools)); reason != tc.reason {
+				t.Fatalf("reason=%q, want %q", reason, tc.reason)
+			}
+			calls, ok, err := decodeToolReply(response, tools)
+			if len(calls) != 0 || ok || err == nil || asPluginError(err).Code != "invalid_tool_call" {
+				t.Fatalf("expected invalid_tool_call rejection; ok=%v len=%d err=%v", ok, len(calls), err)
+			}
+		})
+	}
+}
