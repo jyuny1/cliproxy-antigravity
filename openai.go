@@ -865,20 +865,52 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 	return calls, len(calls) > 0
 }
 
+type toolCallRejection struct {
+	Reason   string
+	Tool     string
+	Param    string
+	Expected string
+}
+
+func formatParameterKinds(kinds parameterKinds) string {
+	var parts []string
+	if kinds&parameterObject != 0 {
+		parts = append(parts, "JSON object")
+	}
+	if kinds&parameterArray != 0 {
+		parts = append(parts, "JSON array")
+	}
+	if kinds&parameterOther != 0 {
+		parts = append(parts, "JSON number/boolean/null")
+	}
+	if kinds&parameterString != 0 {
+		parts = append(parts, "string")
+	}
+	return strings.Join(parts, " or ")
+}
+
 func parseToolCallsWithReason(response string, tools []json.RawMessage, names []string) ([]openAIToolCall, string) {
+	calls, rej := parseToolCallsWithDetail(response, tools, names)
+	return calls, rej.Reason
+}
+
+func parseToolCallsWithDetail(response string, tools []json.RawMessage, names []string) ([]openAIToolCall, toolCallRejection) {
 	if len(names) == 0 {
-		return nil, ""
+		return nil, toolCallRejection{}
 	}
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
 			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
-				return parseInvokes(body, tools, names, nil)
+				var rej toolCallRejection
+				calls, reason := parseInvokesDetail(body, tools, names, nil, &rej)
+				rej.Reason = reason
+				return calls, rej
 			}
-			return nil, "unclosed_wrapper"
+			return nil, toolCallRejection{Reason: "unclosed_wrapper"}
 		}
 	}
-	return nil, ""
+	return nil, toolCallRejection{}
 }
 
 // A model can continue a valid call with a simulated bridge transcript. Match
@@ -904,8 +936,17 @@ func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall
 }
 
 func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *string) ([]openAIToolCall, bool, error) {
+	var detail toolCallRejection
+	calls, ok, err := decodeToolReplyDetail(response, tools, &detail)
+	if err != nil && rejection != nil {
+		*rejection = detail.Reason
+	}
+	return calls, ok, err
+}
+
+func decodeToolReplyDetail(response string, tools []json.RawMessage, rejection *toolCallRejection) ([]openAIToolCall, bool, error) {
 	names := toolNamesFromSpecs(tools)
-	calls, reason := parseToolCallsWithReason(response, tools, names)
+	calls, detail := parseToolCallsWithDetail(response, tools, names)
 	if len(calls) > 0 || len(names) == 0 {
 		return calls, len(calls) > 0, nil
 	}
@@ -918,16 +959,23 @@ func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *
 					if !simulatedToolTurn(body[end+len(wrapper.close):]) {
 						return nil, false, nil
 					}
-					reason = "simulated_tool_turn"
+					detail = toolCallRejection{Reason: "simulated_tool_turn"}
 				}
 			}
 			body = strings.TrimSpace(body)
 			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
 				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
 				if rejection != nil {
-					*rejection = reason
+					*rejection = detail
 				}
-				log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s)", reason)
+				switch {
+				case detail.Tool != "" && detail.Param != "":
+					log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s tool=%s param=%s)", detail.Reason, detail.Tool, detail.Param)
+				case detail.Tool != "":
+					log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s tool=%s)", detail.Reason, detail.Tool)
+				default:
+					log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s)", detail.Reason)
+				}
 				return nil, false, pError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
 			}
 			break
@@ -951,6 +999,16 @@ func nextToolDelimiter(text, delimiter string, start int, cursor *int) int {
 }
 
 func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix) ([]openAIToolCall, string) {
+	return parseInvokesDetail(body, tools, names, fixes, nil)
+}
+
+func parseInvokesDetail(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix, detail *toolCallRejection) ([]openAIToolCall, string) {
+	fail := func(reason, toolName, paramName, expected string) ([]openAIToolCall, string) {
+		if detail != nil {
+			*detail = toolCallRejection{Reason: reason, Tool: toolName, Param: paramName, Expected: expected}
+		}
+		return nil, reason
+	}
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
@@ -993,15 +1051,15 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 				}
 			}
 			if param == nil {
-				return nil, "invalid_parameter_tag"
+				return fail("invalid_parameter_tag", name, "", "")
 			}
 			key := param[1]
 			schema, declared := propertiesByTool[name][key]
 			if !declared {
-				return nil, "undeclared_parameter"
+				return fail("undeclared_parameter", name, key, "")
 			}
 			if _, duplicate := args[key]; duplicate {
-				return nil, "duplicate_parameter"
+				return fail("duplicate_parameter", name, key, "")
 			}
 			valueStart := len(text) - len(body) + len(param[0])
 			paramClose := nextToolDelimiter(text, "</parameter>", valueStart, &nextParamClose)
@@ -1021,7 +1079,7 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 					closeLen = len("</parameter>")
 				}
 				if closeLen == 0 || closePos >= invokeClose || closePos >= paramOpen {
-					return nil, "missing_parameter_close"
+					return fail("missing_parameter_close", name, key, "")
 				}
 				valueEnd = closePos
 				restStart = closePos + closeLen
@@ -1034,7 +1092,7 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 					invokeClose := nextToolDelimiter(text, "</invoke>", valueStart, &nextInvokeClose)
 					valueEnd = min(paramOpen, invokeClose)
 					if valueEnd >= paramClose {
-						return nil, "missing_parameter_close"
+						return fail("missing_parameter_close", name, key, "")
 					}
 					restStart = valueEnd
 				} else {
@@ -1062,12 +1120,12 @@ func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[
 			// matching a declared container shape. Do not repair free text,
 			// ambiguous schemas, or truncated JSON.
 			if recovered && (!valid || kinds&^parameterContainer != 0 || kinds&kind == 0) {
-				return nil, "invalid_unclosed_parameter_value"
+				return fail("invalid_unclosed_parameter_value", name, key, formatParameterKinds(kinds))
 			}
 			// When the schema rules out strings, the value must be JSON of
 			// an allowed kind; otherwise the whole batch stays text.
 			if kinds&(parameterString|parameterUnspecified) == 0 && (!valid || kinds&kind == 0) {
-				return nil, "invalid_parameter_value"
+				return fail("invalid_parameter_value", name, key, formatParameterKinds(kinds))
 			}
 			if valid && kind != parameterString && kinds&parameterUnspecified == 0 && kinds&kind != 0 && (kinds&parameterString == 0 || kind&parameterContainer != 0) {
 				args[key] = json.RawMessage(value)

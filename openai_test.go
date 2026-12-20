@@ -1862,3 +1862,22 @@ func TestDecodeToolReplyRejectsUnsafeShorthandParameterTags(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeToolReplyDetailAndRepairHint(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"vps_edit","parameters":{"type":"object","properties":{"edits":{"type":"array"}}}}}`),
+	}
+	bad := "<function_calls><invoke name=\"vps_edit\"><parameter name=\"edits\">[{\"search\":\"line1\nline2\"}]</parameter></invoke></function_calls>"
+	var rej toolCallRejection
+	_, ok, err := decodeToolReplyDetail(bad, tools, &rej)
+	if ok || err == nil {
+		t.Fatalf("expected rejection, got ok=%v err=%v", ok, err)
+	}
+	if rej.Reason != "invalid_parameter_value" || rej.Tool != "vps_edit" || rej.Param != "edits" || rej.Expected != "JSON array" {
+		t.Fatalf("unexpected rejection detail: %+v", rej)
+	}
+	hint := formatToolRepairHint(rej)
+	if !strings.Contains(hint, `"edits"`) || !strings.Contains(hint, "JSON array") || !strings.Contains(hint, "flat string parameters") {
+		t.Fatalf("unexpected repair hint: %s", hint)
+	}
+}

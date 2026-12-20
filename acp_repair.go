@@ -45,13 +45,34 @@ func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, resu
 
 // Keep rejected output inside its ACP session. Buffer correction turns entirely:
 // neither malformed markup nor a prose apology can replace a client tool call.
+func formatToolRepairHint(rej toolCallRejection) string {
+	switch rej.Reason {
+	case "invalid_parameter_tag":
+		return ` Every parameter must use <parameter name="param_name">value</parameter>, never bare <param_name>...</param_name> or unnamed <parameter> tags.`
+	case "invalid_parameter_value", "invalid_unclosed_parameter_value":
+		expected := rej.Expected
+		if expected == "" {
+			expected = "valid JSON matching the declared schema"
+		}
+		if rej.Param != "" {
+			return fmt.Sprintf(` Parameter %q must be strict %s: inside JSON strings escape double quotes (\"), backslashes (\\), and newlines (\n), with no raw line breaks or trailing commas. If the tool supports flat string parameters for the same action, prefer those over JSON containers.`, rej.Param, expected)
+		}
+		return fmt.Sprintf(` Non-string parameters must be strict %s: inside JSON strings escape double quotes (\"), backslashes (\\), and newlines (\n), with no raw line breaks or trailing commas.`, expected)
+	case "undeclared_parameter":
+		if rej.Param != "" && rej.Tool != "" {
+			return fmt.Sprintf(" Parameter %q is not declared for tool %q; use only declared parameter names.", rej.Param, rej.Tool)
+		}
+	}
+	return ""
+}
+
 func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, tools []json.RawMessage, result agyResult, conv *acpConv) (agyResult, *acpConv, error) {
-	var reason string
-	_, _, rejected := decodeToolReplyReason(result.Response, tools, &reason)
+	var rej toolCallRejection
+	_, _, rejected := decodeToolReplyDetail(result.Response, tools, &rej)
 	if rejected == nil {
 		return result, conv, nil
 	}
-	if cfg.ACPRepairJSXSpaces && reason == "invalid_parameter_value" && ctx.Err() == nil {
+	if cfg.ACPRepairJSXSpaces && rej.Reason == "invalid_parameter_value" && ctx.Err() == nil {
 		start := time.Now()
 		if fixed, count := repairJSXReply(result.Response, tools); count > 0 {
 			result.Response = fixed
@@ -65,11 +86,8 @@ func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, t
 			closeConvs([]*acpConv{conv})
 			return result, nil, classifyAgyError(err, "")
 		}
-		hint := ""
-		if reason == "invalid_parameter_tag" {
-			hint = ` Every parameter must use <parameter name="param_name">value</parameter>, never bare <param_name>...</param_name> or unnamed <parameter> tags.`
-		}
-		note := fmt.Sprintf("Your previous client tool call was rejected (%s). No tool was executed. Return only the corrected call(s) for the same intended action, using the original function_calls wrapper and complete invoke and parameter tags.%s Use only declared tools and parameters, each parameter once, with values matching the declared types. Do not add actions or explanations.", reason, hint)
+		hint := formatToolRepairHint(rej)
+		note := fmt.Sprintf("Your previous client tool call was rejected (%s). No tool was executed. Return only the corrected call(s) for the same intended action, using the original function_calls wrapper and complete invoke and parameter tags.%s Use only declared tools and parameters, each parameter once, with values matching the declared types. Do not add actions or explanations.", rej.Reason, hint)
 		blocks := []acpPromptBlock{{"type": "text", "text": note}}
 		start := time.Now()
 		next, session, err, _ := runACPOnce(ctx, cfg, opts, blocks, func(acpUpdate) error { return nil }, nil, conv)
@@ -81,8 +99,8 @@ func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, t
 		}
 		conv = session
 		usage.addTurn(next.Usage)
-		reason = "expected_tool_call"
-		if _, valid, _ := decodeToolReplyReason(next.Response, tools, &reason); valid {
+		rej = toolCallRejection{Reason: "expected_tool_call"}
+		if _, valid, _ := decodeToolReplyDetail(next.Response, tools, &rej); valid {
 			log.Printf("cliproxy-antigravity: repaired client tool call after %d attempt(s)", attempt)
 			next.Usage = usage
 			return next, conv, nil
