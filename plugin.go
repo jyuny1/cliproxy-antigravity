@@ -16,7 +16,7 @@ const (
 )
 
 // pluginVersion can be overridden with -X main.pluginVersion at build time.
-var pluginVersion = "0.16.0"
+var pluginVersion = "0.17.0"
 
 const (
 	methodPluginRegister        = "plugin.register"
@@ -187,6 +187,7 @@ type modelInfo struct {
 	ID                         string   `json:"ID"`
 	Object                     string   `json:"Object"`
 	OwnedBy                    string   `json:"OwnedBy"`
+	Type                       string   `json:"Type,omitempty"`
 	DisplayName                string   `json:"DisplayName"`
 	Name                       string   `json:"Name"`
 	Description                string   `json:"Description"`
@@ -219,6 +220,9 @@ func decodeExecutorRequest(raw []byte) (rpcExecutorRequest, error) {
 	var req rpcExecutorRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return req, pError("invalid_request", "could not decode executor request: "+err.Error(), http.StatusBadRequest)
+	}
+	if isImageRequest(req) {
+		return req, nil
 	}
 	var err error
 	req.webSearch, err = requestsWebSearch(req.OriginalRequest)
@@ -356,6 +360,19 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if isImageRequest(req) {
+			if !currentConfig().ImageGenerationEnabled {
+				return nil, imageGenerationDisabledError()
+			}
+			if isUnsupportedImageModelFormat(req) {
+				return nil, imageModelEndpointError()
+			}
+			resp, err := executeImage(req)
+			if err != nil {
+				return nil, err
+			}
+			return okEnvelope(resp)
+		}
 		resp, err := executeNonStream(req)
 		if err != nil {
 			return nil, err
@@ -366,6 +383,18 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		req, err := decodeExecutorRequest(request)
 		if err != nil {
 			return nil, err
+		}
+		if isImageRequest(req) {
+			if !currentConfig().ImageGenerationEnabled {
+				return nil, imageGenerationDisabledError()
+			}
+			if isUnsupportedImageModelFormat(req) {
+				return nil, imageModelEndpointError()
+			}
+			if err := validateImageStreamModel(req); err != nil {
+				return nil, err
+			}
+			return nil, pError(errorCodeRequestScoped, "streaming image generation is not supported", http.StatusBadRequest)
 		}
 		if strings.TrimSpace(req.StreamID) == "" {
 			return nil, pError("stream_unavailable", "CLIProxyAPI did not provide a plugin stream ID", 500)
@@ -425,6 +454,12 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		req, err := decodeExecutorRequest(request)
 		if err != nil {
 			return nil, err
+		}
+		if isImageRequest(req) {
+			if !currentConfig().ImageGenerationEnabled {
+				return nil, imageGenerationDisabledError()
+			}
+			return nil, imageModelEndpointError()
 		}
 		// Never stage, reject on max_prompt_bytes, or discover models for count_tokens:
 		// clients call this specifically to measure oversized conversations before compacting.
@@ -589,6 +624,7 @@ func pluginRegistration() registration {
 				{Name: "print_timeout", Type: "string", Default: defaults.PrintTimeout, Description: "Antigravity print timeout, using Go/CLI duration syntax (default: 30m)."},
 				{Name: "dangerously_skip_permissions", Type: "boolean", Default: defaults.DangerouslySkipPermissions, Description: "Pass --dangerously-skip-permissions to agy. Disabled by default."},
 				{Name: "sandbox", Type: "boolean", Default: defaults.Sandbox, Description: "Pass --sandbox to agy when supported by the installed CLI."},
+				{Name: "deny_native_tools", Type: "boolean", Default: defaults.DenyNativeTools, Description: "Print-routed runs only, ignored with dangerously_skip_permissions: pass agy a per-run permissions.deny list for its shell, file-write, MCP and URL-fetch tools so a stray native call returns a tool error instead of cancelling the turn. Replaces settings.json deny rules for the run (default: false)."},
 				{Name: "reasoning_effort", Type: "enum", Default: defaults.DefaultReasoningEffort, EnumValues: []string{"low", "medium", "high", "xhigh", "max"}, Description: "Default reasoning effort for agy sessions (low, medium, high, xhigh, max). Empty uses the per-model default."},
 				{Name: "limits_tracking", Type: "boolean", Default: defaults.LimitsTracking, Description: "Track Antigravity usage limits via agy /usage (default: true)."},
 				{Name: "limits_refresh_interval", Type: "string", Default: defaults.LimitsRefreshInterval, Description: "How long cached usage limits stay fresh, as a duration (default: 1m, minimum 10s)."},
@@ -602,6 +638,7 @@ func pluginRegistration() registration {
 				{Name: "mode", Type: "enum", Default: defaults.Mode, EnumValues: []string{modePrint, modeACP}, Description: "Execution mode: print (default, runs agy -p per request) or acp (keeps a resident agy acp server per account home with session reuse; conversation_id requests stay on print)."},
 				{Name: "acp_stream_grace_period", Type: "string", Default: "0s", Description: "With deferred ACP streaming, release real reasoning after this delay from prompt start. Zero keeps full deferral. Early output ends transparent failover."},
 				{Name: "acp_defer_stream_start", Type: "boolean", Default: defaults.ACPDeferStreamStart, Description: "Hold initial ACP thoughts (up to 64 KiB) and keepalives until answer text or a validated tool call so the host can retry early errors. May increase time to first byte and cause idle timeouts."},
+				{Name: "empty_response_repair_attempts", Type: "integer", Default: defaults.EmptyResponseRepairAttempts, Description: "Extra same-session ACP turns for eligible empty replies (0–5; 0 disables recovery)."},
 				{Name: "tool_call_repair_attempts", Type: "integer", Default: defaults.ToolCallRepairAttempts, Description: "Extra same-session ACP turns for malformed tool calls (0–5; 0 disables repair)."},
 				{Name: "acp_max_workers", Type: "integer", Default: defaults.ACPMaxWorkers, Description: "Cap resident agy acp workers. Idle workers are evicted least-recently-used first; busy workers are never killed and the cap is soft during bursts. 0 (default) keeps one resident per account."},
 				{Name: "conv_debug_file", Type: "string", Default: defaults.ConvDebugFile, Description: "Optional JSONL log path for ACP session reuse lookup/store troubleshooting (contains message excerpts)."},
@@ -617,6 +654,9 @@ func pluginRegistration() registration {
 				{Name: "acp_session_cache_size", Type: "integer", Default: defaults.ACPSessionCacheSize, Description: "mode: acp: most sessions kept for reuse; the least recently used is closed first (default: 256, 16 to 10000)."},
 				{Name: "strip_client_metadata", Type: "boolean", Default: defaults.StripClientMetadata, Description: "Opt-in removal of standalone Anthropic transport header lines (x-anthropic-billing-header:, anthropic-version:, anthropic-beta:) from system and developer messages before they reach agy. User messages are never changed (default: false)."},
 				{Name: "accounts_dir", Type: "string", Default: defaults.AccountsDir, Description: "Directory with one agy home per account. Accounts added from the panel are created here (default ~/.agy-accounts), and every signed-in home in it gets its own CLIProxyAPI auth file. CLIProxyAPI rotates between the accounts."},
+				{Name: "image_generation_enabled", Type: "boolean", Default: defaults.ImageGenerationEnabled, Description: "Enable OpenAI-compatible image generation and editing via nano-banana (requires mode: acp; default: false)."},
+				{Name: "image_max_concurrency", Type: "integer", Default: defaults.ImageMaxConcurrency, Description: "Maximum concurrent image generation requests (default: 2, range 1-16; 0 uses default)."},
+				{Name: "image_coordinator_model", Type: "string", Default: defaults.ImageCoordinatorModel, Description: "Optional agy model used to invoke the built-in image-generator subagent; empty auto-selects a lightweight available model and falls back to the first available session model if none is present (pin this field to avoid falling back to a heavier model)."},
 			},
 		},
 		Capabilities: registrationCapability{
@@ -628,8 +668,8 @@ func pluginRegistration() registration {
 			ModelRouter:               false,
 			Executor:                  true,
 			ExecutorModelScope:        "oauth",
-			ExecutorInputFormats:      []string{"chat-completions"},
-			ExecutorOutputFormats:     []string{"chat-completions", "gemini"},
+			ExecutorInputFormats:      []string{"chat-completions", "openai-image"},
+			ExecutorOutputFormats:     []string{"chat-completions", "gemini", "openai-image"},
 			ManagementAPI:             true,
 			QuotaProvider:             true,
 			AuthProvider:              true,

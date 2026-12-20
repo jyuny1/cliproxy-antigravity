@@ -130,12 +130,19 @@ func newSSRFSafeHTTPClient() *http.Client {
 }
 
 func fetchRemoteAttachment(rawURL string, maxBytes int64) ([]byte, string, error) {
+	return fetchRemoteAttachmentContext(context.Background(), rawURL, maxBytes)
+}
+
+func fetchRemoteAttachmentContext(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
 	if _, err := validateRemoteURL(rawURL); err != nil {
 		return nil, "", err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), acpImageFetchTimeout)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, acpImageFetchTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -340,6 +347,9 @@ func streamHeldForLeadingBanner(streamed string, emittedLen int) bool {
 // starter, ordinary warning-led output can stream immediately instead of being
 // held until the turn completes.
 func streamCouldBeErrorBanner(lower string) bool {
+	if agyIdleBanner(lower, true) {
+		return true
+	}
 	// NOT_FOUND is classified only as an exact standalone banner, so release
 	// the hold as soon as non-space text follows it.
 	if strings.HasPrefix(agyNotFoundBanner, lower) {
@@ -565,8 +575,13 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 
-	if streamed.Len() > emittedLen {
-		if err := out.emit(map[string]any{"content": streamed.String()[emittedLen:]}, nil, nil); err != nil {
+	// An empty turn can be replaced by a buffered same-session continuation.
+	answer := streamed.String()
+	if emittedLen == 0 && strings.TrimSpace(answer) == "" {
+		answer = result.Response
+	}
+	if len(answer) > emittedLen {
+		if err := out.emit(map[string]any{"content": answer[emittedLen:]}, nil, nil); err != nil {
 			out.closeError(err)
 			return
 		}

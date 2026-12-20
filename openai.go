@@ -354,6 +354,7 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	b.WriteString("For example, a string parameter can contain a literal newline, but a JSON object containing a string must encode that newline as \\n inside the JSON string.\n")
 	b.WriteString("Use only declared parameter names, once per call. Parameter tags are reserved; do not include them in values.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
+	b.WriteString("Stop at </function_calls>. Never simulate tool results, subsequent user turns, or client messages.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
 
@@ -396,6 +397,23 @@ func ensurePrivateStagingDir() (string, error) {
 	return dir, nil
 }
 
+// sweepStaleStagingDirs removes staging directories older than an hour that are not active.
+func sweepStaleStagingDirs(base string) {
+	entries, readErr := os.ReadDir(base)
+	if readErr != nil {
+		return
+	}
+	for _, entry := range entries {
+		stale := filepath.Join(base, entry.Name())
+		if _, active := activeStagedDirs.Load(stale); active {
+			continue
+		}
+		if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
+			_ = os.RemoveAll(stale)
+		}
+	}
+}
+
 // writePromptFile stages an oversized prompt in its own private directory and
 // returns the file path. The caller removes the directory when the turn ends.
 func writePromptFile(prompt string) (string, error) {
@@ -404,17 +422,7 @@ func writePromptFile(prompt string) (string, error) {
 		return "", err
 	}
 	// Sweep directories left behind by a crashed turn. A turn can outlast the hour (print_timeout), so its directory is skipped.
-	if entries, readErr := os.ReadDir(base); readErr == nil {
-		for _, entry := range entries {
-			stale := filepath.Join(base, entry.Name())
-			if _, active := activeStagedDirs.Load(stale); active {
-				continue
-			}
-			if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
-				_ = os.RemoveAll(stale)
-			}
-		}
-	}
+	sweepStaleStagingDirs(base)
 	dir, err := os.MkdirTemp(base, "turn-")
 	if err != nil {
 		return "", err
@@ -872,6 +880,22 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	return nil, ""
 }
 
+// A model can continue a valid call with a simulated bridge transcript. Match
+// only the start of the suffix, never markers in arguments or explanatory prose.
+var simulatedTurnHeader = regexp.MustCompile(`^--- message(?: [0-9]+)? role=(?:tool|user)(?:[ \t]+(?:name|tool_call_id)=[^\s]+)* ---`)
+
+func simulatedToolTurn(suffix string) bool {
+	suffix = strings.TrimSpace(suffix)
+	// Some models emit a localized speaker label before the request envelope.
+	if label, rest, ok := strings.Cut(suffix, "\n"); ok && (strings.TrimSpace(label) == "ユーザー" || strings.EqualFold(strings.TrimSpace(label), "user")) && strings.HasPrefix(strings.TrimSpace(rest), "<USER_REQUEST>") {
+		suffix = strings.TrimSpace(rest)
+	}
+	if rest, ok := strings.CutPrefix(suffix, "<USER_REQUEST>"); ok {
+		suffix = strings.TrimSpace(rest)
+	}
+	return simulatedTurnHeader.MatchString(suffix) || strings.HasPrefix(suffix, "[The client-side tools listed earlier in this conversation are still available.")
+}
+
 // decodeToolReply separates rejected tool attempts from ordinary text without
 // exposing arguments in either logs or the client error.
 func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall, bool, error) {
@@ -890,7 +914,10 @@ func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *
 			// A closed example followed by prose still belongs in the text channel.
 			if end := strings.LastIndex(body, wrapper.close); end >= 0 && end+len(wrapper.close) < len(body) {
 				if _, example := parseToolCalls(text[:len(wrapper.open)+end+len(wrapper.close)], tools); example {
-					return nil, false, nil
+					if !simulatedToolTurn(body[end+len(wrapper.close):]) {
+						return nil, false, nil
+					}
+					reason = "simulated_tool_turn"
 				}
 			}
 			body = strings.TrimSpace(body)
@@ -1131,14 +1158,14 @@ func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
 }
 
 // emptyResponseError marks a turn where agy finished successfully without any
-// assistant text. The CLI usually spent that turn running its own built-in
-// tools, so the bridge has nothing to forward and an empty completion would make
-// clients retry the identical request in a loop. Retryable: a fresh attempt, or
+// assistant text or client tool call, often because it spent the turn running
+// its own built-in tools. An empty completion would make clients retry the
+// identical request in a loop. Retryable: a fresh attempt, or
 // a fallback model, can still answer.
 func emptyResponseError() error {
 	return pRetryableError(
 		"empty_assistant_response",
-		"agy returned no assistant text: it likely executed its own tools instead of answering. Retry the request or switch models.",
+		"agy returned no assistant text or client tool call; it may have run its own tools instead of answering. Retry the request or switch models.",
 		http.StatusBadGateway,
 	)
 }
@@ -1147,6 +1174,55 @@ func emptyResponseErrorForStaged(stagedBytes int) error {
 	return pRetryableError(
 		"empty_assistant_response",
 		fmt.Sprintf("agy returned no assistant text after staging a %d-byte prompt: agy may have blocked reading the staged temp file (requires agy >= 1.5.14 auto mode or dangerously_skip_permissions: true without sandbox blocking temp reads); you can also set max_prompt_action: error or max_prompt_bytes: 0", stagedBytes),
+		http.StatusBadGateway,
+	)
+}
+
+// emptyPrintResponseError explains an empty print-mode turn. agy cancels the
+// turn on the first soft-denied native tool call, so whenever it reports one,
+// that tool is the cause and is named instead of guessing at the staged read.
+func emptyPrintResponseError(stagedBytes int, denied []agyDeniedAction, denyEnabled bool) error {
+	var names []string
+	readDenied, covered := false, false
+	for _, action := range denied {
+		name := strings.TrimSpace(action.DisplayName)
+		kind := strings.TrimSpace(action.Action)
+		if kind == "read_file" || strings.EqualFold(name, "read") {
+			readDenied = true
+		}
+		if coveredByNativeToolDeny(kind) {
+			covered = true
+		}
+		switch {
+		case name != "" && kind != "" && !strings.EqualFold(name, kind):
+			name += " (" + kind + ")"
+		case name == "":
+			name = kind
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		if stagedBytes > 0 {
+			return emptyResponseErrorForStaged(stagedBytes)
+		}
+		return emptyResponseError()
+	}
+	staged := ""
+	if stagedBytes > 0 {
+		staged = fmt.Sprintf(" after staging a %d-byte prompt", stagedBytes)
+	}
+	advice := "Retry the request or use mode: acp"
+	if covered && !denyEnabled {
+		advice = "Retry the request, use mode: acp, or set deny_native_tools: true so the model gets a tool error and can recover (it replaces the deny rules in agy's settings.json for each print run)"
+	}
+	if readDenied && stagedBytes > 0 {
+		advice += "; if the denied read was the staged prompt file, allow read_file for the staging directory (agy >= 1.5.14 auto mode allows it) or set max_prompt_action: error or max_prompt_bytes: 0"
+	}
+	return pRetryableError(
+		"empty_assistant_response",
+		fmt.Sprintf("agy returned no assistant text%s: print mode soft-denied the native tool call %s and cancelled the turn. %s", staged, strings.Join(names, ", "), advice),
 		http.StatusBadGateway,
 	)
 }
