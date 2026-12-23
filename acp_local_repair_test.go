@@ -74,6 +74,10 @@ func TestJSXRepairBoundaries(t *testing.T) {
 	if _, n := repairJSXReply(msg, tools); n != 0 {
 		t.Fatal("wrong container")
 	}
+	fixed, n = repairJSXReply(badJSX+"\n---", tools)
+	if n != 1 || fixed != goodJSX {
+		t.Fatalf("expected repair with trailing divider, got n=%d fixed=%q", n, fixed)
+	}
 }
 
 func TestJSXRepairOptIn(t *testing.T) {

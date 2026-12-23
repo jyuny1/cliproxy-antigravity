@@ -1881,3 +1881,69 @@ func TestDecodeToolReplyDetailAndRepairHint(t *testing.T) {
 		t.Fatalf("unexpected repair hint: %s", hint)
 	}
 }
+
+func TestToolCallTrailingDivider(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"change":{"type":"object"}}}}}`),
+	}
+	valid := `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`
+	for _, tc := range []struct {
+		name   string
+		suffix string
+	}{
+		{name: "dashes", suffix: "\n---\n"},
+		{name: "asterisks", suffix: "\n***\n"},
+		{name: "underscores", suffix: "\n___\n"},
+		{name: "equals", suffix: "\n===\n"},
+		{name: "crlf", suffix: "\r\n---\r\n"},
+		{name: "multiple dividers", suffix: "\n---\n\n***\n___\n==="},
+		{name: "spaced divider", suffix: "\n  ----  \n"},
+		{name: "same line divider", suffix: "---"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(valid+tc.suffix, tools)
+			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Name != "edit" {
+				t.Fatalf("expected valid call, got calls=%d ok=%v err=%v", len(calls), ok, err)
+			}
+		})
+	}
+
+	fencedValid := "```tool_calls\n<invoke name=\"edit\"><parameter name=\"change\">{\"text\":\"ok\"}</parameter></invoke>\n```"
+	if calls, ok, err := decodeToolReply(fencedValid+"\n---\n", tools); err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("expected valid fenced call with divider, got calls=%d ok=%v err=%v", len(calls), ok, err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{name: "malformed invoke with divider", reply: `<function_calls><invoke name="edit"><parameter name="change">{bad}</parameter></invoke></function_calls>` + "\n---"},
+		{name: "closed wrapper inside unclosed param with divider", reply: `<function_calls><invoke name="edit"><parameter name="change">{"text":"</function_calls>` + "\n---"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rej toolCallRejection
+			calls, ok, err := decodeToolReplyDetail(tc.reply, tools, &rej)
+			if ok || len(calls) != 0 || err == nil || asPluginError(err).Code != "invalid_tool_call" {
+				t.Fatalf("expected invalid_tool_call rejection, got calls=%d ok=%v rej=%+v err=%v", len(calls), ok, rej, err)
+			}
+			if tc.name == "malformed invoke with divider" && rej.Reason != "invalid_parameter_value" {
+				t.Fatalf("expected invalid_parameter_value, got %+v", rej)
+			}
+			if tc.name == "closed wrapper inside unclosed param with divider" && rej.Reason == "unclosed_wrapper" {
+				t.Fatalf("expected invoke/parameter parse failure instead of unclosed_wrapper, got %+v", rej)
+			}
+		})
+	}
+
+	for _, prose := range []string{
+		valid + "\n---\nSome note",
+		valid + "\nSome note",
+		valid + "\n-*-\nNote",
+		valid + "\n--- note",
+		valid + "\n--",
+	} {
+		if calls, ok, err := decodeToolReply(prose, tools); ok || len(calls) != 0 || err != nil {
+			t.Fatalf("expected plain text for %q, got calls=%d ok=%v err=%v", prose, len(calls), ok, err)
+		}
+	}
+}

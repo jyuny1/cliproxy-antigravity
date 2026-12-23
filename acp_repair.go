@@ -169,7 +169,7 @@ func repairJSXReply(response string, tools []json.RawMessage) (string, int) {
 		if !ok {
 			continue
 		}
-		body, ok = strings.CutSuffix(body, wrapper.close)
+		body, ok = splitToolCallWrapperBody(body, wrapper.close)
 		if !ok {
 			break
 		}

@@ -894,6 +894,40 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	return calls, rej.Reason
 }
 
+// isTrailingToolDivider reports whether suffix contains only whitespace and
+// Markdown horizontal-rule divider lines (3+ identical '-', '*', '_', or '=').
+func isTrailingToolDivider(suffix string) bool {
+	for _, line := range strings.Split(suffix, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if len(trimmed) < 3 {
+			return false
+		}
+		ch := trimmed[0]
+		if ch != '-' && ch != '*' && ch != '_' && ch != '=' {
+			return false
+		}
+		for i := 1; i < len(trimmed); i++ {
+			if trimmed[i] != ch {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func splitToolCallWrapperBody(rest, closeTag string) (string, bool) {
+	if body, complete := strings.CutSuffix(rest, closeTag); complete {
+		return body, true
+	}
+	if end := strings.LastIndex(rest, closeTag); end >= 0 && isTrailingToolDivider(rest[end+len(closeTag):]) {
+		return rest[:end], true
+	}
+	return "", false
+}
+
 func parseToolCallsWithDetail(response string, tools []json.RawMessage, names []string) ([]openAIToolCall, toolCallRejection) {
 	if len(names) == 0 {
 		return nil, toolCallRejection{}
@@ -901,7 +935,7 @@ func parseToolCallsWithDetail(response string, tools []json.RawMessage, names []
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
-			if body, complete := strings.CutSuffix(rest, wrapper.close); complete {
+			if body, complete := splitToolCallWrapperBody(rest, wrapper.close); complete {
 				var rej toolCallRejection
 				calls, reason := parseInvokesDetail(body, tools, names, nil, &rej)
 				rej.Reason = reason
@@ -915,7 +949,10 @@ func parseToolCallsWithDetail(response string, tools []json.RawMessage, names []
 
 // A model can continue a valid call with a simulated bridge transcript. Match
 // only the start of the suffix, never markers in arguments or explanatory prose.
-var simulatedTurnHeader = regexp.MustCompile(`^--- message(?: [0-9]+)? role=(?:tool|user)(?:[ \t]+(?:name|tool_call_id)=[^\s]+)* ---`)
+var (
+	simulatedTurnHeader          = regexp.MustCompile(`^--- message(?: [0-9]+)? role=(?:tool|user)(?:[ \t]+(?:name|tool_call_id)=[^\s]+)* ---`)
+	truncatedSimulatedTurnHeader = regexp.MustCompile(`^--- message(?: [0-9]+)?(?:[ \t]*\z|[ \t]+r(?:o(?:l(?:e(?:=(?:t(?:o(?:o(?:l)?)?)?|u(?:s(?:e(?:r)?)?)?)?)?)?)?)?[ \t]*\z|[ \t]+role=(?:tool|user)(?:[ \t]+[^\n]*)?(?:\r?\n|\z))`)
+)
 
 func simulatedToolTurn(suffix string) bool {
 	suffix = strings.TrimSpace(suffix)
@@ -926,7 +963,7 @@ func simulatedToolTurn(suffix string) bool {
 	if rest, ok := strings.CutPrefix(suffix, "<USER_REQUEST>"); ok {
 		suffix = strings.TrimSpace(rest)
 	}
-	return simulatedTurnHeader.MatchString(suffix) || strings.HasPrefix(suffix, "[The client-side tools listed earlier in this conversation are still available.")
+	return simulatedTurnHeader.MatchString(suffix) || truncatedSimulatedTurnHeader.MatchString(suffix) || strings.HasPrefix(suffix, "[The client-side tools listed earlier in this conversation are still available.")
 }
 
 // decodeToolReply separates rejected tool attempts from ordinary text without
