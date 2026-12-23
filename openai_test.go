@@ -1947,3 +1947,48 @@ func TestToolCallTrailingDivider(t *testing.T) {
 		}
 	}
 }
+
+func TestToolCallTrailingWaitBanner(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}}}}}`),
+	}
+	valid := `<function_calls>
+<invoke name="bash">
+<parameter name="command">echo ok</parameter>
+<parameter name="timeout">45</parameter>
+</invoke>
+</function_calls>`
+
+	for _, tc := range []struct {
+		name   string
+		suffix string
+	}{
+		{name: "turn ended waiting", suffix: "\n--- Turn ended waiting for client tool result ---\n"},
+		{name: "waiting with boilerplate notes", suffix: "\n--- Waiting for client tool result ---\nThe client application will execute the tool call(s) and return the result in the next turn.\nStopping here.\n"},
+		{name: "waiting for tool result", suffix: "\n--- Waiting for tool result ---"},
+		{name: "waiting for tool execution crlf", suffix: "\r\n--- Waiting for client tool execution ---\r\nStopping here.\r\n"},
+		{name: "end of turn banner", suffix: "\n--- End of turn ---\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(valid+tc.suffix, tools)
+			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Name != "bash" {
+				t.Fatalf("expected valid call, got calls=%d ok=%v err=%v", len(calls), ok, err)
+			}
+		})
+	}
+
+	fenced := "```tool_calls\n" + `<invoke name="bash"><parameter name="command">echo ok</parameter></invoke>` + "\n```"
+	if calls, ok, err := decodeToolReply(fenced+"\n--- Turn ended waiting for client tool result ---\n", tools); err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("expected valid fenced call with wait banner, got calls=%d ok=%v err=%v", len(calls), ok, err)
+	}
+
+	for _, prose := range []string{
+		valid + "\nStopping here.",
+		valid + "\nThe client application will execute the tool call(s) and return the result in the next turn.",
+		valid + "\n--- Waiting for client tool result ---\nHere is a regular explanation to the user.",
+	} {
+		if calls, ok, err := decodeToolReply(prose, tools); ok || len(calls) != 0 || err != nil {
+			t.Fatalf("expected plain text for %q, got calls=%d ok=%v err=%v", prose, len(calls), ok, err)
+		}
+	}
+}

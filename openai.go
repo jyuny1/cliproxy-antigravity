@@ -354,7 +354,7 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	b.WriteString("For example, a string parameter can contain a literal newline, but a JSON object containing a string must encode that newline as \\n inside the JSON string.\n")
 	b.WriteString("Use only declared parameter names, once per call. Parameter tags are reserved; do not include them in values.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
-	b.WriteString("Stop at </function_calls>. Never simulate tool results, subsequent user turns, or client messages.\n")
+	b.WriteString("Stop immediately after </function_calls> with no trailing text, dividers, or status banners. Never simulate tool results, subsequent user turns, or client messages.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
 
@@ -894,35 +894,65 @@ func parseToolCallsWithReason(response string, tools []json.RawMessage, names []
 	return calls, rej.Reason
 }
 
-// isTrailingToolDivider reports whether suffix contains only whitespace and
-// Markdown horizontal-rule divider lines (3+ identical '-', '*', '_', or '=').
-func isTrailingToolDivider(suffix string) bool {
+var (
+	trailingToolWaitBanner = regexp.MustCompile(`(?i)^-{3,}\s+(?:(?:turn\s+ended|stopping(?:\s+here)?|paused)\s+)?(?:waiting\s+for\s+(?:the\s+)?(?:client\s+)?tool(?:\s+call(?:s|\(s\))?)?\s+(?:result|results|output|outputs|response|responses|execution)|end\s+of\s+turn|turn\s+ended|stopping(?:\s+here)?)\s+-{3,}$`)
+	trailingToolWaitNote   = regexp.MustCompile(`(?i)^(?:the\s+client(?:\s+application)?\s+will\s+(?:run|execute)\s+(?:the\s+)?(?:tool|tool\s+call(?:s|\(s\))?|them)\b.*|stopping(?:\s+here)?\.?|waiting\s+for\s+(?:the\s+)?(?:client\s+)?tool(?:\s+call(?:s|\(s\))?)?\s+(?:result|results|output|outputs|response|responses|execution)\.?|end\s+of\s+turn\.?)$`)
+)
+
+func isTrailingToolDividerLine(trimmed string) bool {
+	if len(trimmed) < 3 {
+		return false
+	}
+	ch := trimmed[0]
+	if ch != '-' && ch != '*' && ch != '_' && ch != '=' {
+		return false
+	}
+	for i := 1; i < len(trimmed); i++ {
+		if trimmed[i] != ch {
+			return false
+		}
+	}
+	return true
+}
+
+// isTrailingToolTrailer reports whether suffix contains only whitespace,
+// Markdown horizontal-rule divider lines (3+ identical '-', '*', '_', or '='),
+// or a bridge-style waiting-for-tool-result status banner optionally followed
+// by short boilerplate waiting/stopping lines.
+func isTrailingToolTrailer(suffix string) bool {
+	nonEmpty := 0
+	hasBanner := false
+	hasNote := false
 	for _, line := range strings.Split(suffix, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
 		}
-		if len(trimmed) < 3 {
-			return false
+		nonEmpty++
+		if isTrailingToolDividerLine(trimmed) {
+			continue
 		}
-		ch := trimmed[0]
-		if ch != '-' && ch != '*' && ch != '_' && ch != '=' {
-			return false
+		if trailingToolWaitBanner.MatchString(trimmed) {
+			hasBanner = true
+			continue
 		}
-		for i := 1; i < len(trimmed); i++ {
-			if trimmed[i] != ch {
-				return false
-			}
+		if trailingToolWaitNote.MatchString(trimmed) {
+			hasNote = true
+			continue
 		}
+		return false
 	}
-	return true
+	if hasNote && !hasBanner {
+		return false
+	}
+	return !hasBanner || nonEmpty <= 6
 }
 
 func splitToolCallWrapperBody(rest, closeTag string) (string, bool) {
 	if body, complete := strings.CutSuffix(rest, closeTag); complete {
 		return body, true
 	}
-	if end := strings.LastIndex(rest, closeTag); end >= 0 && isTrailingToolDivider(rest[end+len(closeTag):]) {
+	if end := strings.LastIndex(rest, closeTag); end >= 0 && isTrailingToolTrailer(rest[end+len(closeTag):]) {
 		return rest[:end], true
 	}
 	return "", false
@@ -956,6 +986,30 @@ var (
 
 func simulatedToolTurn(suffix string) bool {
 	suffix = strings.TrimSpace(suffix)
+	// Skip leading wait banners (and any boilerplate wait notes after one)
+	// before checking for a simulated bridge turn header.
+	sawBanner := false
+	for {
+		first, rest, ok := strings.Cut(suffix, "\n")
+		if !ok {
+			break
+		}
+		trimmed := strings.TrimSpace(first)
+		if trimmed == "" || isTrailingToolDividerLine(trimmed) {
+			suffix = strings.TrimSpace(rest)
+			continue
+		}
+		if trailingToolWaitBanner.MatchString(trimmed) {
+			sawBanner = true
+			suffix = strings.TrimSpace(rest)
+			continue
+		}
+		if sawBanner && trailingToolWaitNote.MatchString(trimmed) {
+			suffix = strings.TrimSpace(rest)
+			continue
+		}
+		break
+	}
 	// Some models emit a localized speaker label before the request envelope.
 	if label, rest, ok := strings.Cut(suffix, "\n"); ok && (strings.TrimSpace(label) == "ユーザー" || strings.EqualFold(strings.TrimSpace(label), "user")) && strings.HasPrefix(strings.TrimSpace(rest), "<USER_REQUEST>") {
 		suffix = strings.TrimSpace(rest)
