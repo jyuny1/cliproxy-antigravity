@@ -1104,7 +1104,7 @@ func parseWrapperInvokes(rest, closeTag string, tools []json.RawMessage, names [
 		body = strings.TrimLeftFunc(body[len(m[0]):], unicode.IsSpace)
 		name := resolveToolName(m[1], names)
 		if !slices.Contains(names, name) {
-			return fail("unknown_tool", "", "", "")
+			return fail("unknown_tool", m[1], "", "")
 		}
 		args := map[string]any{}
 		for !strings.HasPrefix(body, "</invoke>") {

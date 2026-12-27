@@ -1879,9 +1879,44 @@ func TestDecodeToolReplyDetailAndRepairHint(t *testing.T) {
 	if rej.Reason != "invalid_parameter_value" || rej.Tool != "vps_edit" || rej.Param != "edits" || rej.Expected != "JSON array" {
 		t.Fatalf("unexpected rejection detail: %+v", rej)
 	}
-	hint := formatToolRepairHint(rej)
-	if !strings.Contains(hint, `"edits"`) || !strings.Contains(hint, "JSON array") || !strings.Contains(hint, "flat string parameters") {
+	hint := formatToolRepairHint(rej, tools)
+	if !strings.Contains(hint, `"edits"`) || !strings.Contains(hint, "JSON array") || !strings.Contains(hint, "flat string parameters") || !strings.Contains(hint, `Declared schema for "edits": {"type":"array"}`) {
 		t.Fatalf("unexpected repair hint: %s", hint)
+	}
+
+	askTools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"ask_user_question","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}}},"required":["questions"]}}}`),
+		json.RawMessage(`{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}`),
+	}
+	var undeclaredRej toolCallRejection
+	badUndeclared := `<function_calls><invoke name="ask_user_question"><parameter name="question">Proceed?</parameter></invoke></function_calls>`
+	if _, ok, err := decodeToolReplyDetail(badUndeclared, askTools, &undeclaredRej); ok || err == nil {
+		t.Fatalf("expected undeclared_parameter rejection, got ok=%v err=%v", ok, err)
+	}
+	if undeclaredRej.Reason != "undeclared_parameter" || undeclaredRej.Tool != "ask_user_question" || undeclaredRej.Param != "question" {
+		t.Fatalf("unexpected undeclared rejection: %+v", undeclaredRej)
+	}
+	undeclaredHint := formatToolRepairHint(undeclaredRej, askTools)
+	if !strings.Contains(undeclaredHint, `Declared parameters for "ask_user_question": questions.`) || !strings.Contains(undeclaredHint, `"required":["questions"]`) {
+		t.Fatalf("expected declared params and schema in hint, got: %s", undeclaredHint)
+	}
+
+	noParamHint := formatToolRepairHint(toolCallRejection{Reason: "undeclared_parameter", Tool: "ping", Param: "foo"}, askTools)
+	if !strings.Contains(noParamHint, `declares no parameters`) {
+		t.Fatalf("expected no-parameter hint, got: %s", noParamHint)
+	}
+
+	var unknownRej toolCallRejection
+	badUnknown := `<function_calls><invoke name="ask_question"><parameter name="question">hi</parameter></invoke></function_calls>`
+	if _, ok, err := decodeToolReplyDetail(badUnknown, askTools, &unknownRej); ok || err == nil {
+		t.Fatalf("expected unknown_tool rejection, got ok=%v err=%v", ok, err)
+	}
+	if unknownRej.Reason != "unknown_tool" || unknownRej.Tool != "ask_question" {
+		t.Fatalf("unexpected unknown_tool rejection: %+v", unknownRej)
+	}
+	unknownHint := formatToolRepairHint(unknownRej, askTools)
+	if !strings.Contains(unknownHint, `"ask_question"`) || !strings.Contains(unknownHint, "ask_user_question, ping") {
+		t.Fatalf("unexpected unknown_tool hint: %s", unknownHint)
 	}
 }
 

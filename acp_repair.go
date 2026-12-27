@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 )
@@ -56,22 +58,107 @@ func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, resu
 
 // Keep rejected output inside its ACP session. Buffer correction turns entirely:
 // neither malformed markup nor a prose apology can replace a client tool call.
-func formatToolRepairHint(rej toolCallRejection) string {
+const (
+	maxToolSchemaHintBytes  = 4000
+	maxParamSchemaHintBytes = 2000
+)
+
+func compactSchemaSnippet(raw json.RawMessage, maxBytes int) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return ""
+	}
+	if buf.Len() == 0 || buf.Len() > maxBytes {
+		return ""
+	}
+	return buf.String()
+}
+
+func declaredToolParameters(toolName string, tools []json.RawMessage) ([]string, string, map[string]json.RawMessage, bool) {
+	if toolName == "" {
+		return nil, "", nil, false
+	}
+	for _, raw := range tools {
+		var tool struct {
+			Function struct {
+				Name       string          `json:"name"`
+				Parameters json.RawMessage `json:"parameters"`
+			} `json:"function"`
+		}
+		if err := json.Unmarshal(raw, &tool); err != nil || tool.Function.Name != toolName {
+			continue
+		}
+		var params struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+		}
+		_ = json.Unmarshal(tool.Function.Parameters, &params)
+		names := make([]string, 0, len(params.Properties))
+		for k := range params.Properties {
+			names = append(names, k)
+		}
+		slices.Sort(names)
+		return names, compactSchemaSnippet(tool.Function.Parameters, maxToolSchemaHintBytes), params.Properties, true
+	}
+	return nil, "", nil, false
+}
+
+func formatToolRepairHint(rej toolCallRejection, tools []json.RawMessage) string {
 	switch rej.Reason {
+	case "unknown_tool":
+		declared := toolNamesFromSpecs(tools)
+		switch {
+		case rej.Tool != "" && len(declared) > 0:
+			return fmt.Sprintf(" Tool %q is not declared. Declared tools: %s.", rej.Tool, strings.Join(declared, ", "))
+		case len(declared) > 0:
+			return fmt.Sprintf(" Declared tools: %s.", strings.Join(declared, ", "))
+		}
 	case "invalid_parameter_tag":
-		return ` Every parameter must use <parameter name="param_name">value</parameter>, never bare <param_name>...</param_name> or unnamed <parameter> tags.`
+		base := ` Every parameter must use <parameter name="param_name">value</parameter>, never bare <param_name>...</param_name> or unnamed <parameter> tags.`
+		if names, _, _, found := declaredToolParameters(rej.Tool, tools); found && len(names) > 0 {
+			return base + fmt.Sprintf(" Declared parameters for %q: %s.", rej.Tool, strings.Join(names, ", "))
+		}
+		return base
 	case "invalid_parameter_value", "invalid_unclosed_parameter_value":
 		expected := rej.Expected
 		if expected == "" {
 			expected = "valid JSON matching the declared schema"
 		}
+		var b strings.Builder
 		if rej.Param != "" {
-			return fmt.Sprintf(` Parameter %q must be strict %s: inside JSON strings escape double quotes (\"), backslashes (\\), and newlines (\n), with no raw line breaks or trailing commas. If the tool supports flat string parameters for the same action, prefer those over JSON containers.`, rej.Param, expected)
+			fmt.Fprintf(&b, ` Parameter %q must be strict %s: inside JSON strings escape double quotes (\"), backslashes (\\), and newlines (\n), with no raw line breaks or trailing commas. If the tool supports flat string parameters for the same action, prefer those over JSON containers.`, rej.Param, expected)
+			if _, _, props, found := declaredToolParameters(rej.Tool, tools); found {
+				if snippet := compactSchemaSnippet(props[rej.Param], maxParamSchemaHintBytes); snippet != "" {
+					fmt.Fprintf(&b, " Declared schema for %q: %s", rej.Param, snippet)
+				}
+			}
+		} else {
+			fmt.Fprintf(&b, ` Non-string parameters must be strict %s: inside JSON strings escape double quotes (\"), backslashes (\\), and newlines (\n), with no raw line breaks or trailing commas.`, expected)
 		}
-		return fmt.Sprintf(` Non-string parameters must be strict %s: inside JSON strings escape double quotes (\"), backslashes (\\), and newlines (\n), with no raw line breaks or trailing commas.`, expected)
+		return b.String()
 	case "undeclared_parameter":
 		if rej.Param != "" && rej.Tool != "" {
-			return fmt.Sprintf(" Parameter %q is not declared for tool %q; use only declared parameter names.", rej.Param, rej.Tool)
+			var b strings.Builder
+			fmt.Fprintf(&b, " Parameter %q is not declared for tool %q.", rej.Param, rej.Tool)
+			if names, rawParams, _, found := declaredToolParameters(rej.Tool, tools); found {
+				if len(names) == 0 {
+					fmt.Fprintf(&b, " Tool %q declares no parameters; omit all <parameter> tags.", rej.Tool)
+				} else {
+					fmt.Fprintf(&b, " Declared parameters for %q: %s.", rej.Tool, strings.Join(names, ", "))
+					if rawParams != "" {
+						fmt.Fprintf(&b, " Tool parameter schema: %s", rawParams)
+					}
+				}
+			} else {
+				b.WriteString(" Use only declared parameter names.")
+			}
+			return b.String()
+		}
+	case "duplicate_parameter":
+		if rej.Param != "" && rej.Tool != "" {
+			return fmt.Sprintf(" Parameter %q was supplied more than once for tool %q; include each parameter only once.", rej.Param, rej.Tool)
 		}
 	}
 	return ""
@@ -97,7 +184,7 @@ func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, t
 			closeConvs([]*acpConv{conv})
 			return result, nil, classifyAgyError(err, "")
 		}
-		hint := formatToolRepairHint(rej)
+		hint := formatToolRepairHint(rej, tools)
 		note := fmt.Sprintf("Your previous client tool call was rejected (%s). No tool was executed. Return only the corrected call(s) for the same intended action, using the original function_calls wrapper and complete invoke and parameter tags.%s Use only declared tools and parameters, each parameter once, with values matching the declared types. Do not add actions or explanations.", rej.Reason, hint)
 		blocks := []acpPromptBlock{{"type": "text", "text": note}}
 		start := time.Now()
