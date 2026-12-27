@@ -1918,6 +1918,50 @@ func TestDecodeToolReplyDetailAndRepairHint(t *testing.T) {
 	if !strings.Contains(unknownHint, `"ask_question"`) || !strings.Contains(unknownHint, "ask_user_question, ping") {
 		t.Fatalf("unexpected unknown_tool hint: %s", unknownHint)
 	}
+
+	var dupRej toolCallRejection
+	badDup := `<function_calls><invoke name="ask_user_question"><parameter name="questions">[]</parameter><parameter name="questions">[]</parameter></invoke></function_calls>`
+	if _, ok, err := decodeToolReplyDetail(badDup, askTools, &dupRej); ok || err == nil {
+		t.Fatalf("expected duplicate_parameter rejection, got ok=%v err=%v", ok, err)
+	}
+	if dupRej.Reason != "duplicate_parameter" || dupRej.Tool != "ask_user_question" || dupRej.Param != "questions" {
+		t.Fatalf("unexpected duplicate_parameter rejection: %+v", dupRej)
+	}
+	dupHint := formatToolRepairHint(dupRej, askTools)
+	if !strings.Contains(dupHint, "more than once") || !strings.Contains(dupHint, `"questions"`) {
+		t.Fatalf("unexpected duplicate_parameter hint: %s", dupHint)
+	}
+
+	var badTagRej toolCallRejection
+	badTag := `<function_calls><invoke name="ask_user_question"><bogus>1</bogus></invoke></function_calls>`
+	if _, ok, err := decodeToolReplyDetail(badTag, askTools, &badTagRej); ok || err == nil {
+		t.Fatalf("expected invalid_parameter_tag rejection, got ok=%v err=%v", ok, err)
+	}
+	if badTagRej.Reason != "invalid_parameter_tag" || badTagRej.Tool != "ask_user_question" {
+		t.Fatalf("unexpected invalid_parameter_tag rejection: %+v", badTagRej)
+	}
+	badTagHint := formatToolRepairHint(badTagRej, askTools)
+	if !strings.Contains(badTagHint, `Declared parameters for "ask_user_question": questions.`) {
+		t.Fatalf("expected declared parameters in invalid_parameter_tag hint, got: %s", badTagHint)
+	}
+
+	bigDesc := strings.Repeat("x", maxToolSchemaHintBytes+100)
+	bigParamDesc := strings.Repeat("y", maxParamSchemaHintBytes+100)
+	bigTools := []json.RawMessage{
+		json.RawMessage(fmt.Sprintf(`{"type":"function","function":{"name":"big_tool","parameters":{"type":"object","description":%q,"properties":{"a":{"type":"array","description":%q},"b":{"type":"array"}}}}}`, bigDesc, bigParamDesc)),
+	}
+	bigUndeclaredHint := formatToolRepairHint(toolCallRejection{Reason: "undeclared_parameter", Tool: "big_tool", Param: "c"}, bigTools)
+	if !strings.Contains(bigUndeclaredHint, `Declared parameters for "big_tool": a, b.`) || strings.Contains(bigUndeclaredHint, "Tool parameter schema:") {
+		t.Fatalf("expected oversized tool schema to be omitted while keeping names, got: %s", bigUndeclaredHint)
+	}
+	bigParamHint := formatToolRepairHint(toolCallRejection{Reason: "invalid_parameter_value", Tool: "big_tool", Param: "a", Expected: "JSON array"}, bigTools)
+	if strings.Contains(bigParamHint, `Declared schema for "a"`) {
+		t.Fatalf("expected oversized param schema to be omitted, got: %s", bigParamHint)
+	}
+	smallParamHint := formatToolRepairHint(toolCallRejection{Reason: "invalid_parameter_value", Tool: "big_tool", Param: "b", Expected: "JSON array"}, bigTools)
+	if !strings.Contains(smallParamHint, `Declared schema for "b": {"type":"array"}`) {
+		t.Fatalf("expected small param schema to be included, got: %s", smallParamHint)
+	}
 }
 
 func TestToolCallTrailingDivider(t *testing.T) {

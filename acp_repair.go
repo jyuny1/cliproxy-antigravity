@@ -56,8 +56,6 @@ func repairACPEmpty(ctx context.Context, cfg pluginConfig, opts agyOptions, resu
 	return result, conv, nil
 }
 
-// Keep rejected output inside its ACP session. Buffer correction turns entirely:
-// neither malformed markup nor a prose apology can replace a client tool call.
 const (
 	maxToolSchemaHintBytes  = 4000
 	maxParamSchemaHintBytes = 2000
@@ -164,6 +162,8 @@ func formatToolRepairHint(rej toolCallRejection, tools []json.RawMessage) string
 	return ""
 }
 
+// Keep rejected output inside its ACP session. Buffer correction turns entirely:
+// neither malformed markup nor a prose apology can replace a client tool call.
 func repairACPToolCall(ctx context.Context, cfg pluginConfig, opts agyOptions, tools []json.RawMessage, result agyResult, conv *acpConv) (agyResult, *acpConv, error) {
 	var rej toolCallRejection
 	_, _, rejected := decodeToolReplyDetail(result.Response, tools, &rej)
