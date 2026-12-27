@@ -46,6 +46,10 @@ if [ "$1" = "models" ]; then
   printf 'mock-model-xhigh\\tMock Model (XHigh)\\n'
   exit 0
 fi
+if [ "$#" -eq 2 ] && [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  printf '%s\\n' '{"status":"SUCCESS","response":"","command":{"name":"usage","data":{"groups":[{"name":"Mock Models","description":"Models within this group: Mock Model","buckets":[{"id":"mock-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'
+  exit 0
+fi
 format="text"
 slash=1
 conversation=""
@@ -134,7 +138,12 @@ def main() -> int:
                 )
         assert result["capabilities"]["executor_model_scope"] == "oauth"
         fields = {f["Name"]: f for f in result["metadata"]["ConfigFields"]}
-        if fields["reasoning_effort"]["Type"] != "enum" or fields["reasoning_effort"]["EnumValues"] != ["low", "medium", "high", "xhigh", "max"] or fields["binary_path"]["Default"] != "agy":
+        if (
+            fields["reasoning_effort"]["Type"] != "enum"
+            or fields["reasoning_effort"]["EnumValues"] != ["low", "medium", "high", "xhigh", "max"]
+            or fields["binary_path"]["Default"] != "agy"
+            or fields["strip_client_metadata"]["Default"] is not False
+        ):
             raise RuntimeError(f"unexpected config field metadata: {fields}")
 
         if result["capabilities"].get("model_router"):
@@ -179,7 +188,8 @@ def main() -> int:
         content = openai_payload["choices"][0]["message"]["content"]
         if content != "mock response":
             raise RuntimeError(f"unexpected assistant content: {content!r}")
-        if openai_payload["usage"]["total_tokens"] != 13:
+        usage = openai_payload["usage"]
+        if (usage["prompt_tokens"], usage["prompt_tokens_details"]["cached_tokens"], usage["total_tokens"]) != (12, 2, 15):
             raise RuntimeError(f"unexpected usage: {openai_payload['usage']}")
         conversation_id = openai_payload.get("conversation_id", "")
         if not conversation_id.startswith("agy.v1."):

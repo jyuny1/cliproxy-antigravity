@@ -29,6 +29,18 @@ type agyUsage struct {
 	TotalTokens     int `json:"total_tokens"`
 }
 
+// AGY print reports cache reads separately from input, unlike our normalized
+// ACP results. Only convert native print responses, never internal round trips.
+func (u *agyUsage) includePrintCache() {
+	if u.CacheReadTokens <= 0 {
+		return
+	}
+	if u.TotalTokens == 0 || u.TotalTokens == u.InputTokens+u.OutputTokens {
+		u.TotalTokens = u.InputTokens + u.OutputTokens + u.CacheReadTokens
+	}
+	u.InputTokens += u.CacheReadTokens
+}
+
 type agyResult struct {
 	ConversationID  string   `json:"conversation_id"`
 	Status          string   `json:"status"`
@@ -37,6 +49,16 @@ type agyResult struct {
 	DurationSeconds float64  `json:"duration_seconds"`
 	NumTurns        int      `json:"num_turns"`
 	Usage           agyUsage `json:"usage"`
+	// DeniedActions lists native tool calls print mode soft-denied. agy
+	// cancels the turn on the first one, so it explains an empty response.
+	DeniedActions     []agyDeniedAction `json:"denied_actions"`
+	cacheMetricsUsage *acpCacheMetricsUsage
+	completion        acpCompletion
+}
+
+type agyDeniedAction struct {
+	Action      string `json:"action"`
+	DisplayName string `json:"display_name"`
 }
 
 type agyStreamEvent struct {
@@ -52,18 +74,23 @@ type agyStreamEvent struct {
 	Result *agyResult `json:"result"`
 
 	// Some older builds can emit a terminal result without an event wrapper.
-	Status   string   `json:"status"`
-	Response string   `json:"response"`
-	Error    string   `json:"error"`
-	Usage    agyUsage `json:"usage"`
+	Status        string            `json:"status"`
+	Response      string            `json:"response"`
+	Error         string            `json:"error"`
+	Usage         agyUsage          `json:"usage"`
+	DeniedActions []agyDeniedAction `json:"denied_actions"`
 }
 
 type agyOptions struct {
+	onStreamGrace   func() error
+	holdForRepair   func(*acpClient) // Called before releasing the successful initial ACP turn.
 	NativeModel     string
 	OutputFormat    string
 	ConversationID  string
 	ReasoningEffort string
 	HasTools        bool
+	HasVideo        bool
+	WebSearch       bool
 }
 
 type processRegistry struct {
@@ -232,7 +259,14 @@ func readModelCatalogCache(cfg pluginConfig) ([]modelInfo, map[string]string) {
 	if cached.BinaryPath != cfg.BinaryPath || cached.AccountHome != cfg.AccountHome || len(cached.Models) == 0 {
 		return nil, nil
 	}
-	return cached.Models, cached.NativeByID
+	if !imageGenerationAvailable(cfg) {
+		models := stripBuiltinImageModel(cached.Models)
+		if len(models) == 0 {
+			return nil, nil
+		}
+		return models, stripBuiltinImageNativeMap(cached.NativeByID)
+	}
+	return upgradeBuiltinImageModel(cached.Models), cached.NativeByID
 }
 
 // mergeCatalogModels keeps the first entry per ID so a stale cache cannot shadow
@@ -303,7 +337,9 @@ func cachedEnabledModels(cfg pluginConfig) []modelInfo {
 	}
 	modelCatalog.Unlock()
 	if len(merged) == 0 {
-		merged, _ = builtinCatalog()
+		merged, _ = builtinCatalog(cfg)
+	} else {
+		merged = syncBuiltinImageModel(merged, imageGenerationAvailable(cfg))
 	}
 	return cloneModels(merged)
 }
@@ -387,7 +423,7 @@ func discoverModels(cfg pluginConfig) []modelInfo {
 	return cloneModels(models)
 }
 
-func builtinCatalog() ([]modelInfo, map[string]string) {
+func builtinCatalog(cfg pluginConfig) ([]modelInfo, map[string]string) {
 	models := standardBuiltinModels()
 	nativeByID := map[string]string{
 		"agy/default":                     "",
@@ -403,7 +439,32 @@ func builtinCatalog() ([]modelInfo, map[string]string) {
 		"gemini-3.8-flash-low":            "gemini-3.8-flash-low",
 		"Gemini 3.8 Flash (Low)":          "gemini-3.8-flash-low",
 	}
+	if imageGenerationAvailable(cfg) {
+		models = append(models, builtinImageModel())
+		nativeByID[imageModelID] = imageModelID
+		nativeByID["agy/"+imageModelID] = imageModelID
+		nativeByID["antigravity/"+imageModelID] = imageModelID
+	}
 	return models, nativeByID
+}
+
+// cachedCatalogModels returns in-memory or disk-cached catalog models without
+// blocking on in-flight discovery or starting a new agy discovery process.
+func cachedCatalogModels(cfg pluginConfig) ([]modelInfo, map[string]string) {
+	key := catalogKey(cfg)
+	modelCatalog.Lock()
+	entry := modelCatalog.entries[key]
+	if entry != nil && len(entry.models) > 0 {
+		models := syncBuiltinImageModel(entry.models, imageGenerationAvailable(cfg))
+		nativeByID := entry.nativeByID
+		if !imageGenerationAvailable(cfg) {
+			nativeByID = stripBuiltinImageNativeMap(nativeByID)
+		}
+		modelCatalog.Unlock()
+		return models, nativeByID
+	}
+	modelCatalog.Unlock()
+	return readModelCatalogCache(cfg)
 }
 
 // loadCatalog returns the catalog of cfg's account home; ok is false when discovery failed and the
@@ -422,6 +483,10 @@ func loadCatalog(cfg pluginConfig) (models []modelInfo, nativeByID map[string]st
 		case cached && (time.Since(entry.fetchedAt) < catalogTTL || entry.loading != nil || time.Since(entry.failedAt) < catalogRetryAfter):
 			models, nativeByID = entry.models, entry.nativeByID
 			modelCatalog.Unlock()
+			models = syncBuiltinImageModel(models, imageGenerationAvailable(cfg))
+			if !imageGenerationAvailable(cfg) {
+				nativeByID = stripBuiltinImageNativeMap(nativeByID)
+			}
 			return models, nativeByID, true
 		case entry.loading != nil:
 			wait := entry.loading
@@ -430,7 +495,7 @@ func loadCatalog(cfg pluginConfig) (models []modelInfo, nativeByID map[string]st
 			continue
 		case time.Since(entry.failedAt) < catalogRetryAfter:
 			if cachedModels, cachedMapping := readModelCatalogCache(cfg); len(cachedModels) > 0 {
-				cachedModels = normalizeCachedModelNames(cachedModels)
+				cachedModels = normalizeCachedModelNames(cfg, cachedModels)
 				if modelCatalog.entries[key] == entry {
 					entry.models, entry.nativeByID = cachedModels, cachedMapping
 				}
@@ -438,7 +503,7 @@ func loadCatalog(cfg pluginConfig) (models []modelInfo, nativeByID map[string]st
 				return cachedModels, cachedMapping, true
 			}
 			modelCatalog.Unlock()
-			models, nativeByID = builtinCatalog()
+			models, nativeByID = builtinCatalog(cfg)
 			return models, nativeByID, false
 		}
 		loading := make(chan struct{})
@@ -457,9 +522,12 @@ func loadCatalog(cfg pluginConfig) (models []modelInfo, nativeByID map[string]st
 		} else {
 			entry.failedAt = time.Now()
 			if cached {
-				models, nativeByID, ok = entry.models, entry.nativeByID, true
+				models, nativeByID, ok = syncBuiltinImageModel(entry.models, imageGenerationAvailable(cfg)), entry.nativeByID, true
+				if !imageGenerationAvailable(cfg) {
+					nativeByID = stripBuiltinImageNativeMap(nativeByID)
+				}
 			} else if cachedModels, cachedMapping := readModelCatalogCache(cfg); len(cachedModels) > 0 {
-				models = mergeCatalogModels(models, normalizeCachedModelNames(cachedModels))
+				models = mergeCatalogModels(models, normalizeCachedModelNames(cfg, cachedModels))
 				nativeByID = mergeCatalogMapping(nativeByID, cachedMapping)
 				if modelCatalog.entries[key] == entry {
 					entry.models, entry.nativeByID = models, nativeByID
@@ -474,7 +542,7 @@ func loadCatalog(cfg pluginConfig) (models []modelInfo, nativeByID map[string]st
 }
 
 func discoverCatalog(cfg pluginConfig) ([]modelInfo, map[string]string, bool) {
-	models, nativeByID := builtinCatalog()
+	models, nativeByID := builtinCatalog(cfg)
 	discoveryComplete := false
 
 	if cfg.Mode == modeACP {
@@ -524,6 +592,25 @@ func discoverCatalog(cfg pluginConfig) ([]modelInfo, map[string]string, bool) {
 	return models, nativeByID, discoveryComplete
 }
 
+// setEffortLevels lists on each base model the efforts agy offers as <base>-<effort> variants.
+// Every model gets a non-nil level list, or CLIProxyAPI fills in GPT's levels.
+func setEffortLevels(models []modelInfo) {
+	variants := map[string]bool{}
+	for _, m := range models {
+		if base, effort, _ := splitEffortSuffix(m.ID); effort != "" {
+			variants[base+"-"+effort] = true
+		}
+	}
+	for i := range models {
+		models[i].Thinking.Levels = []string{}
+		for _, effort := range []string{"low", "medium", "high", "xhigh", "max"} {
+			if variants[models[i].ID+"-"+effort] {
+				models[i].Thinking.Levels = append(models[i].Thinking.Levels, effort)
+			}
+		}
+	}
+}
+
 // mergeDiscoveredNativeMap records direct and base-slug mappings deterministically.
 func mergeDiscoveredNativeMap(nativeByID, mapping map[string]string) {
 	// Pass 1: record direct mappings. Pass 2: normalize derived base slugs so
@@ -554,8 +641,8 @@ func containsFold(values []string, target string) bool {
 	return false
 }
 
-func normalizeCachedModelNames(models []modelInfo) []modelInfo {
-	out := cloneModels(models)
+func normalizeCachedModelNames(cfg pluginConfig, models []modelInfo) []modelInfo {
+	out := cloneModels(syncBuiltinImageModel(models, imageGenerationAvailable(cfg)))
 	for i := range out {
 		if out[i].ID != "" {
 			out[i].Name = out[i].ID
@@ -570,6 +657,7 @@ func cloneModels(in []modelInfo) []modelInfo {
 	for i := range out {
 		out[i].SupportedGenerationMethods = append([]string(nil), out[i].SupportedGenerationMethods...)
 	}
+	setEffortLevels(out)
 	return out
 }
 
@@ -741,7 +829,7 @@ func cachedNativeMapping(cfg pluginConfig) map[string]string {
 	if _, diskMapping := readModelCatalogCache(cfg); len(diskMapping) > 0 {
 		return diskMapping
 	}
-	_, builtinMapping := builtinCatalog()
+	_, builtinMapping := builtinCatalog(cfg)
 	return builtinMapping
 }
 
@@ -1029,7 +1117,26 @@ func parseExecutionOptions(req rpcExecutorRequest, cfg pluginConfig) (agyOptions
 		ConversationID:  requestConversationID(chatReq.conversationFields, req.Headers, req.Metadata),
 		ReasoningEffort: effort,
 		HasTools:        len(chatReq.Tools) > 0,
+		HasVideo:        requestHasVideo(chatReq),
+		WebSearch:       req.webSearch,
 	}, requestedModel
+}
+
+// requestHasVideo reports whether the current turn needs print mode for video.
+func requestHasVideo(req chatCompletionRequest) bool {
+	for _, msg := range req.Messages[currentTurnStart(req.Messages):] {
+		var blocks []map[string]any
+		if err := json.Unmarshal(msg.Content, &blocks); err != nil {
+			continue
+		}
+		for _, block := range blocks {
+			switch block["type"] {
+			case "video_url", "input_video":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func normalizeEffort(s string) string {
@@ -1063,6 +1170,9 @@ func agyArgs(cfg pluginConfig, opts agyOptions) []string {
 	if cfg.Sandbox {
 		args = append(args, "--sandbox")
 	}
+	if deniesNativeTools(cfg) {
+		args = append(args, "--settings", nativeToolDenySettings())
+	}
 	model := strings.TrimSpace(opts.NativeModel)
 	effort := strings.TrimSpace(opts.ReasoningEffort)
 
@@ -1084,6 +1194,37 @@ func agyArgs(cfg pluginConfig, opts agyOptions) []string {
 		args = append(args, "--effort", effort)
 	}
 	return args
+}
+
+func deniesNativeTools(cfg pluginConfig) bool {
+	return cfg.DenyNativeTools && !cfg.DangerouslySkipPermissions
+}
+
+// nativeToolDenyRules are the agy actions deny_native_tools refuses. Web search
+// turns forbid URL fetching too, so the list is the same for every turn.
+var nativeToolDenyRules = []string{"command", "write_file", "mcp", "execute_url"}
+
+// nativeToolDenySettings denies agy's side-effecting native tools for one print
+// run. Print mode cancels the whole turn when a tool needs confirmation, while an
+// explicit deny rule returns a tool error the model can recover from in the same
+// turn. agy merges the allow list from settings.json, so staged-prompt reads stay
+// allowed, but this list replaces settings.json deny rules for the run.
+func nativeToolDenySettings() string {
+	deny := make([]string, 0, len(nativeToolDenyRules))
+	for _, action := range nativeToolDenyRules {
+		deny = append(deny, action+"(*)")
+	}
+	raw, _ := json.Marshal(map[string]any{"permissions": map[string]any{"deny": deny}})
+	return string(raw)
+}
+
+func coveredByNativeToolDeny(action string) bool {
+	for _, rule := range nativeToolDenyRules {
+		if action == rule {
+			return true
+		}
+	}
+	return false
 }
 
 func commandTimeout(cfg pluginConfig) time.Duration {
@@ -1109,7 +1250,10 @@ func newAgyCommand(ctx context.Context, cfg pluginConfig, opts agyOptions, promp
 	return cmd, nil
 }
 
-func runAgyJSON(cfg pluginConfig, opts agyOptions, prompt string) (agyResult, string, error) {
+func runAgyJSON(cfg pluginConfig, opts agyOptions, prompt string) (result agyResult, stderrText string, err error) {
+	defer func() {
+		err = applyAgyAccountError(cfg.AccountHome, err)
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout(cfg))
 	defer cancel()
 
@@ -1137,9 +1281,15 @@ func runAgyJSON(cfg pluginConfig, opts agyOptions, prompt string) (agyResult, st
 		if errWait != nil {
 			return agyResult{}, stderr.String(), classifyAgyError(errWait, stderr.String())
 		}
+		if err := printResultError("", stderr.String()); err != nil {
+			return result, stderr.String(), err
+		}
 		return agyResult{}, stderr.String(), pError("invalid_upstream_response", "agy returned invalid JSON: "+errParse.Error(), http.StatusBadGateway)
 	}
 
+	if err := printResultError(result.Response, stderr.String(), result.Error); err != nil {
+		return result, stderr.String(), err
+	}
 	if !strings.EqualFold(result.Status, "SUCCESS") {
 		msg := strings.TrimSpace(result.Error)
 		if msg == "" {
@@ -1156,6 +1306,39 @@ func runAgyJSON(cfg pluginConfig, opts agyOptions, prompt string) (agyResult, st
 	return result, stderr.String(), nil
 }
 
+// Print runs a fresh process per turn, so its structured stderr is turn-local
+// even when the CLI exits successfully or does not produce a result object.
+func printResultError(response, stderr string, errorFields ...string) error {
+	structured, found, text, entitlement := readAgyStderr(stderr)
+	if entitlement != "" && found && isAgyTOSReason(structured.Reason) {
+		return agyEntitlementError(entitlement)
+	}
+	// A generic stream error must not hide an entitlement or eligibility rejection.
+	for _, message := range errorFields {
+		if err := agyEntitlementError(message); err != nil {
+			return err
+		}
+	}
+	if found && (isAgyTOSReason(structured.Reason) || agyLicenseUnavailable(structured.ShortError) || agyAccountNotEligible(structured.ShortError)) {
+		return classifyAgyFailure(errors.New(strings.TrimSpace(response)), structured, true, text)
+	}
+	if response = strings.TrimSpace(response); strings.HasPrefix(response, "⚠") &&
+		(agyTOSViolation(response) || agyLicenseUnavailable(response) || agyAccountNotEligible(response)) {
+		return classifyAgyError(errors.New(response), "")
+	}
+	return nil
+}
+
+func agyEntitlementError(message string) error {
+	if agyLicenseUnavailable(message) {
+		return agyLicenseUnavailableError(message, currentConfig().AutoDisableInvalidLicense)
+	}
+	if agyAccountNotEligible(message) {
+		return agyAccountNotEligibleError(message)
+	}
+	return nil
+}
+
 func parseAgyJSONOutput(raw []byte) (agyResult, error) {
 	trimmed := bytes.TrimSpace(raw)
 	var result agyResult
@@ -1163,6 +1346,7 @@ func parseAgyJSONOutput(raw []byte) (agyResult, error) {
 		return result, fmt.Errorf("empty stdout")
 	}
 	if json.Unmarshal(trimmed, &result) == nil && result.Status != "" {
+		result.Usage.includePrintCache()
 		return result, nil
 	}
 
@@ -1174,6 +1358,7 @@ func parseAgyJSONOutput(raw []byte) (agyResult, error) {
 		}
 		result = agyResult{}
 		if err := json.Unmarshal(line, &result); err == nil && result.Status != "" {
+			result.Usage.includePrintCache()
 			return result, nil
 		}
 	}
@@ -1193,9 +1378,17 @@ const agyErrorPrefix = "AGY_ERROR:"
 
 // splitAgyStderr separates the last structured AGY_ERROR line from the human-readable stderr text.
 func splitAgyStderr(stderr string) (agyStructuredError, bool, string) {
-	var structured agyStructuredError
-	found := false
-	var text []string
+	structured, found, text, _ := readAgyStderr(stderr)
+	return structured, found, text
+}
+
+func readAgyStderr(stderr string) (structured agyStructuredError, found bool, text, entitlement string) {
+	var lines []string
+	remember := func(message string) {
+		if entitlement == "" && (agyLicenseUnavailable(message) || agyAccountNotEligible(message)) {
+			entitlement = message
+		}
+	}
 	for _, line := range strings.Split(stderr, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if rest, ok := strings.CutPrefix(trimmed, agyErrorPrefix); ok {
@@ -1203,20 +1396,247 @@ func splitAgyStderr(stderr string) (agyStructuredError, bool, string) {
 			if json.Unmarshal([]byte(strings.TrimSpace(rest)), &parsed) == nil {
 				structured = parsed
 				found = true
+				remember(parsed.ShortError)
 			}
 			continue
 		}
 		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "error:"))
 		if trimmed != "" {
-			text = append(text, trimmed)
+			lines = append(lines, trimmed)
+			if strings.HasPrefix(trimmed, "⚠") {
+				remember(trimmed)
+			}
 		}
 	}
-	return structured, found, strings.Join(text, "\n")
+	return structured, found, strings.Join(lines, "\n"), entitlement
+}
+
+// agyTransientUnavailable reports whether an Antigravity error message is the
+// transient "no capacity" 503 that should cool down the credential and retry
+// instead of being surfaced as a successful empty turn.
+func agyTransientUnavailable(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "no capacity available") ||
+		strings.Contains(lower, "unavailable (code 503)") ||
+		(strings.Contains(lower, "experiencing high traffic") && strings.Contains(lower, "try again"))
+}
+
+// agyCapacityBanner matches the upstream no-capacity banner by its leading
+// wording. agyTransientUnavailable stays deliberately broad for stderr
+// diagnostics, but an assistant answer that merely mentions capacity (say, a
+// Kubernetes cluster with no free nodes) must not be discarded as a 503.
+func agyCapacityBanner(body string) bool {
+	lower := strings.ToLower(strings.TrimSpace(body))
+	if strings.HasPrefix(lower, "no capacity available for model ") {
+		return true
+	}
+	if strings.HasPrefix(lower, "our servers are experiencing high traffic") &&
+		strings.Contains(lower, "try again") {
+		return true
+	}
+	return strings.HasPrefix(lower, "unavailable (code 503)") &&
+		strings.Contains(lower, "no capacity available")
+}
+
+// agyQuotaReset extracts the reset delay from a quota banner. It understands
+// the relative form ("Resets in 98h43m51s.") and the absolute form agy uses
+// for the weekly model limit ("resets at 2026-12-08T14:15:22Z (in 93h25m0s)").
+func agyQuotaReset(msg string) time.Duration {
+	lower := strings.ToLower(msg)
+	const atMarker = "resets at "
+	if idx := strings.Index(lower, atMarker); idx >= 0 {
+		rest := strings.TrimSpace(msg[idx+len(atMarker):])
+		if cut := strings.IndexAny(rest, " \t\n\r("); cut >= 0 {
+			rest = rest[:cut]
+		}
+		if resetAt, err := time.Parse(time.RFC3339, rest); err == nil {
+			if d := time.Until(resetAt); d > 0 {
+				return d
+			}
+		}
+		// Fall back to the parenthesized duration, e.g. "(in 93h25m0s)".
+		if in := strings.Index(lower[idx:], "(in "); in >= 0 {
+			rest := msg[idx+in+len("(in "):]
+			if cut := strings.Index(rest, ")"); cut >= 0 {
+				rest = rest[:cut]
+			}
+			rest = strings.ReplaceAll(strings.TrimSpace(rest), " ", "")
+			if d, err := time.ParseDuration(rest); err == nil && d > 0 {
+				return d
+			}
+		}
+	}
+	const marker = "resets in "
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		return 0
+	}
+	rest := msg[idx+len(marker):]
+	if cut := strings.IndexAny(rest, ".\n\r"); cut >= 0 {
+		rest = rest[:cut]
+	}
+	rest = strings.ReplaceAll(strings.TrimSpace(rest), " ", "")
+	d, err := time.ParseDuration(rest)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
+const tosViolationCode = "tos_violation"
+
+const (
+	agyLicensePrefix     = "you do not have a valid license of this product"
+	agyEligibilityPrefix = "eligibility check failed"
+	agyTOsBannerPrefix   = "this service has been disabled in this account"
+	agyWeeklyLimitPrefix = "antigravity weekly limit for "
+)
+
+func agyWarningBody(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if strings.HasPrefix(msg, "⚠") {
+		msg = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(msg, "⚠"), "\ufe0f"))
+	}
+	return strings.ToLower(msg)
+}
+
+// agyLicenseUnavailable reports the ⚠ license banner that agy emits when its
+// entitlement check fails. The credential cannot serve the request, so this is
+// an account-level rejection rather than assistant content.
+func agyLicenseUnavailable(msg string) bool {
+	return strings.HasPrefix(agyWarningBody(msg), agyLicensePrefix)
+}
+
+// isAgyTOSReason reports whether an upstream policy reason means the account
+// has been deactivated for a Terms of Service violation. The *_CONTACT_SUPPORT
+// values are the reason codes the agy CLI itself recognizes (#91).
+func isAgyTOSReason(reason string) bool {
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "TOS_VIOLATION", "SERVICE_SUSPENDED",
+		"TOS_VIOLATION_CONTACT_SUPPORT", "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT":
+		return true
+	}
+	return false
+}
+
+// agyTOSViolation reports whether the agent surfaced a Terms of Service
+// violation. This is a credential-level failure: the account has been
+// deactivated upstream and must be taken out of rotation.
+func agyTOSViolation(msg string) bool {
+	lower := agyWarningBody(msg)
+	return isAgyTOSReason(msg) || (strings.HasPrefix(lower, agyTOsBannerPrefix) && strings.Contains(lower, "terms of service"))
+}
+
+// agyTOSBannerLine returns the first line of msg that is a ToS banner. Error
+// text and stderr are joined, so the banner need not start the message.
+func agyTOSBannerLine(msg string) string {
+	for _, line := range strings.Split(msg, "\n") {
+		if agyTOSViolation(line) {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
+
+func agyTOSViolationError(msg string, autoDisable bool) error {
+	msg = nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation")
+	if autoDisable {
+		return pError(tosViolationCode, msg, http.StatusForbidden)
+	}
+	return pError("agy_permission_denied", msg, http.StatusForbidden)
+}
+
+// unconfirmedTOSError marks a ToS banner that carried no structured reason.
+// It never authorizes a disable; it only lets the caller flag manual review.
+type unconfirmedTOSError struct{ error }
+
+func (e *unconfirmedTOSError) Unwrap() error { return e.error }
+
+const agyTOSManualReviewNote = " (auto_disable_tos: no structured suspension reason was returned, so this account was left enabled; review and disable it manually)"
+
+// agyUnconfirmedTOSError reports a text-only ToS banner. Banner text is not
+// evidence for a permanent disable, so with auto_disable_tos on, the message
+// says that the operator must act instead.
+func agyUnconfirmedTOSError(msg string) error {
+	if currentConfig().AutoDisableTOS {
+		msg = nonEmpty(msg, "Antigravity account has been deactivated for a Terms of Service violation") + agyTOSManualReviewNote
+	}
+	return &unconfirmedTOSError{agyTOSViolationError(msg, false)}
+}
+
+func agyLicenseUnavailableError(msg string, terminal bool) error {
+	msg = nonEmpty(msg, "Antigravity account does not have a valid license")
+	if terminal {
+		// Do not send tos_violation: the host persists a disable for that code.
+		return pError("agy_license_unavailable", msg, http.StatusForbidden)
+	}
+	return pRetryableErrorAfter("agy_license_unavailable", msg, http.StatusServiceUnavailable, 30)
+}
+
+// agyAccountNotEligible recognizes the explicit eligibility banner. Browser
+// verification can restore access; this is not a permanent disable signal.
+func agyAccountNotEligible(msg string) bool {
+	lower := agyWarningBody(msg)
+	return strings.HasPrefix(lower, agyEligibilityPrefix+":") && strings.Contains(lower, "not eligible for antigravity")
+}
+
+// agyAccountNotEligibleError is retryable: the browser verification flow can
+// restore access, so eligibility must not permanently disable the credential.
+func agyAccountNotEligibleError(msg string) error {
+	const fallback = "Antigravity account is not eligible; verify the account in the browser"
+	return pRetryableErrorAfter("agy_account_not_eligible", nonEmpty(msg, fallback), http.StatusForbidden, 30)
+}
+
+// Recognize only the complete executor warning. While streaming, hold its
+// prefixes too, but never buffer an unbounded duration or trailing prose.
+func agyIdleBanner(body string, partial bool) bool {
+	const prefix = "agent executor error: generating and executing: request failed: stream idle timeout ("
+	const suffix = ": context deadline exceeded"
+	rest, ok := strings.CutPrefix(body, prefix)
+	if !ok {
+		return partial && strings.HasPrefix(prefix, body)
+	}
+	raw, tail, closed := strings.Cut(rest, ")")
+	if len(raw) > 32 {
+		return false
+	}
+	if !closed {
+		return partial
+	}
+	d, err := time.ParseDuration(raw)
+	return err == nil && d > 0 && (strings.TrimSpace(tail) == suffix || (partial && strings.HasPrefix(suffix, strings.TrimLeftFunc(tail, unicode.IsSpace))))
+}
+
+// Match only the complete CLI warning, not explanations mentioning a 404.
+const agyNotFoundBanner = "not_found (code 404): requested entity was not found."
+
+// agyErrorBanner reports whether the agent surfaced a terminal upstream error
+// as its assistant message (a leading ⚠ banner) instead of failing the turn.
+// The account-level checks are anchored to the known upstream banner wording so
+// an ordinary answer that merely discusses Terms of Service or licensing is not
+// rejected as an account failure.
+func agyErrorBanner(msg string) bool {
+	t := strings.TrimSpace(msg)
+	if !strings.HasPrefix(t, "⚠") {
+		return false
+	}
+	body := agyWarningBody(t)
+	quotaBanner := (strings.HasPrefix(body, "individual quota reached") &&
+		(strings.Contains(body, "upgrade your subscription") || strings.Contains(body, "resets in"))) ||
+		(strings.HasPrefix(body, agyWeeklyLimitPrefix) && strings.Contains(body, "exhausted"))
+	return body == agyNotFoundBanner || agyIdleBanner(body, false) || agyCapacityBanner(body) || quotaBanner || agyAccountNotEligible(body) ||
+		agyTOSViolation(body) || agyLicenseUnavailable(body)
 }
 
 func classifyAgyError(err error, stderr string) error {
-	structured, hasStructured, stderrText := splitAgyStderr(stderr)
+	structured, hasStructured, stderrText, entitlement := readAgyStderr(stderr)
+	if entitlement != "" && hasStructured && isAgyTOSReason(structured.Reason) && !errors.Is(err, context.DeadlineExceeded) {
+		return agyEntitlementError(entitlement)
+	}
+	return classifyAgyFailure(err, structured, hasStructured, stderrText)
+}
 
+func classifyAgyFailure(err error, structured agyStructuredError, hasStructured bool, stderrText string) error {
 	// "exit status N" says nothing useful when agy explained itself on stderr.
 	var exitErr *exec.ExitError
 	errText := errorString(err)
@@ -1238,11 +1658,47 @@ func classifyAgyError(err error, stderr string) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return pRetryableError("agy_timeout", "Antigravity CLI did not finish before the command timeout", http.StatusGatewayTimeout)
 	}
+	if strings.HasPrefix(msg, "⚠") && agyIdleBanner(agyWarningBody(msg), false) {
+		return pRetryableError("agy_upstream_stream_timeout", "Antigravity upstream stream idle timeout", http.StatusGatewayTimeout)
+	}
+	if strings.HasPrefix(msg, "⚠") && agyWarningBody(msg) == agyNotFoundBanner {
+		return pRetryableError("agy_upstream_not_found", "Antigravity reported that the requested entity was not found.", http.StatusBadGateway)
+	}
 
 	if hasStructured {
 		switch {
+		case agyLicenseUnavailable(structured.ShortError) || agyLicenseUnavailable(msg):
+			return agyLicenseUnavailableError(nonEmpty(structured.ShortError, msg), currentConfig().AutoDisableInvalidLicense)
+		case agyAccountNotEligible(structured.ShortError) || agyAccountNotEligible(msg):
+			return agyAccountNotEligibleError(nonEmpty(structured.ShortError, msg))
+		case isAgyTOSReason(structured.Reason):
+			enabled := currentConfig().AutoDisableTOS
+			classified := agyTOSViolationError(nonEmpty(structured.ShortError, msg), enabled)
+			if enabled {
+				return &structuredTOSError{classified}
+			}
+			return classified
+		case agyTOSViolation(structured.ShortError):
+			return agyUnconfirmedTOSError(structured.ShortError)
+		case currentConfig().AutoDisableTOS && agyTOSBannerLine(msg) != "":
+			return agyUnconfirmedTOSError(agyTOSBannerLine(msg))
+		case strings.EqualFold(structured.Status, "UNAVAILABLE") || structured.ErrorCode == http.StatusServiceUnavailable:
+			// Keep recognized capacity failures retryable even if agy omits the
+			// retryable flag, but do not force a 120s credential cooldown for
+			// UNAVAILABLE payloads that agy marks as non-retryable.
+			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
+			if structured.Retryable || agyTransientUnavailable(detail) {
+				return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
+			}
+			return pError("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable)
 		case structured.Status == "RESOURCE_EXHAUSTED" || structured.ErrorCode == http.StatusTooManyRequests:
-			markLimitsStale()
+			// Structured quota errors still carry the reset wording; attach it as
+			// the cooldown so the host rests this credential until the quota renews
+			// instead of retrying a dead account on every request.
+			detail := strings.Join([]string{msg, structured.ShortError, structured.Reason}, "\n")
+			if reset := agyQuotaReset(detail); reset > 0 {
+				return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, int(reset.Seconds()))
+			}
 			return &pluginError{Code: "agy_rate_limit", Message: nonEmpty(msg, "Antigravity quota or rate limit reached"), HTTPStatus: http.StatusTooManyRequests, Retryable: structured.Retryable}
 		case structured.Status == "UNAUTHENTICATED" || structured.ErrorCode == http.StatusUnauthorized:
 			return pError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
@@ -1256,8 +1712,18 @@ func classifyAgyError(err error, stderr string) error {
 	}
 
 	switch {
-	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"):
-		markLimitsStale()
+	case !hasStructured && agyTOSViolation(msg):
+		return agyUnconfirmedTOSError(msg)
+	case !hasStructured && agyLicenseUnavailable(msg):
+		return agyLicenseUnavailableError(msg, currentConfig().AutoDisableInvalidLicense)
+	case !hasStructured && agyAccountNotEligible(msg):
+		return agyAccountNotEligibleError(msg)
+	case strings.Contains(lower, "quota"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"), strings.Contains(lower, "resource_exhausted"), strings.Contains(lower, "weekly limit"):
+		// An exhausted individual quota can report days until reset; cool the
+		// credential until then so every request does not retry a dead account.
+		if reset := agyQuotaReset(msg); reset > 0 {
+			return pRetryableErrorAfter("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests, int(reset.Seconds()))
+		}
 		return pRetryableError("agy_rate_limit", nonEmpty(msg, "Antigravity quota or rate limit reached"), http.StatusTooManyRequests)
 	case strings.Contains(lower, "invalid --effort"), (strings.Contains(lower, "has no ") && strings.Contains(lower, " effort")), strings.Contains(lower, "--effort is not supported"):
 		return pError(errorCodeRequestScoped, nonEmpty(msg, "Antigravity model does not support the requested reasoning effort"), http.StatusBadRequest)
@@ -1265,6 +1731,11 @@ func classifyAgyError(err error, stderr string) error {
 		return pError(errorCodeModelNotFound, nonEmpty(msg, "Antigravity model not found"), http.StatusNotFound)
 	case strings.Contains(lower, "sign in"), strings.Contains(lower, "login"), strings.Contains(lower, "authenticate"), strings.Contains(lower, "credential"):
 		return pError("agy_authentication_error", nonEmpty(msg, "Antigravity CLI is not authenticated"), http.StatusUnauthorized)
+	case agyTransientUnavailable(msg):
+		// Check capacity after the more specific quota, request, and credential
+		// classes so an unrelated error that merely quotes capacity wording does
+		// not get misclassified as a retryable 503.
+		return pRetryableErrorAfter("agy_upstream_unavailable", nonEmpty(msg, "Antigravity upstream unavailable"), http.StatusServiceUnavailable, 120)
 	default:
 		return &pluginError{Code: "agy_execution_error", Message: nonEmpty(msg, "Antigravity CLI execution failed"), HTTPStatus: http.StatusBadGateway, Retryable: hasStructured && structured.Retryable}
 	}
@@ -1324,7 +1795,7 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 	}
 	opts.ConversationID = nativeID
 	session.NativeID = nativeID
-	chatReq, err := decodeChatRequest(req.Payload)
+	chatReq, err := decodeExecutorChatRequest(req, cfg.StripClientMetadata)
 	if err != nil {
 		return agyExecution{}, err
 	}
@@ -1333,30 +1804,51 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 			return agyExecution{}, err
 		}
 	}
-	prompt, err := buildChatPrompt(chatReq, nativeID, cfg.Workdir)
+	var prompt string
+	var mediaRefs []string
+	if applyPromptLimit {
+		prompt, mediaRefs, err = buildChatPromptTracked(chatReq, nativeID, cfg.Workdir)
+	} else {
+		prompt, err = buildChatPrompt(chatReq, nativeID, cfg.Workdir)
+	}
 	if err != nil {
+		releaseMediaRefs(mediaRefs)
 		return agyExecution{}, err
 	}
 	run := agyExecution{cfg: cfg, opts: opts, prompt: prompt, fullPrompt: prompt, promptBytes: len(prompt), session: session}
+	cleanup := make([]func(), 0, 2)
+	if len(mediaRefs) > 0 {
+		cleanup = append(cleanup, func() { releaseMediaRefs(mediaRefs) })
+	}
 	if applyPromptLimit && cfg.MaxPromptBytes > 0 && len(prompt) > cfg.MaxPromptBytes {
 		if cfg.MaxPromptAction == promptActionError {
 			log.Printf("cliproxy-antigravity: rejecting oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+			for _, fn := range cleanup {
+				fn()
+			}
 			return agyExecution{}, promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
 		}
-		staged, buildErr := buildChatPromptFor(chatReq, nativeID, cfg.Workdir, true)
-		if buildErr != nil {
-			return agyExecution{}, buildErr
-		}
+		// Reuse the rendered message body and its held attachments instead of
+		// downloading or staging them again to change the preamble.
+		staged := withStagedPreamble(prompt)
 		path, writeErr := writePromptFile(staged)
 		if writeErr != nil {
+			releaseMediaRefs(mediaRefs)
 			return agyExecution{}, pError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
 		}
 		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		run.prompt = fileHandoffPromptFor(path, len(staged), len(chatReq.Tools) > 0)
+		run.prompt = fileHandoffPromptFor(path, staged, len(chatReq.Tools) > 0, mediaRefs...)
 		run.stagedBytes = len(staged)
-		run.cleanup = func() { removeStagedPrompt(path) }
+		cleanup = append(cleanup, func() { removeStagedPrompt(path) })
 	} else if applyPromptLimit && cfg.MaxPromptBytes == 0 && len(prompt) >= defaultMaxPromptBytes {
 		log.Printf("cliproxy-antigravity: warning: inline prompt is %d bytes (messages=%d, tools=%d, model=%s) with max_prompt_bytes=0; agy may truncate the tail", len(prompt), len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
+	}
+	if len(cleanup) > 0 {
+		run.cleanup = func() {
+			for i := len(cleanup) - 1; i >= 0; i-- {
+				cleanup[i]()
+			}
+		}
 	}
 	return run, nil
 }
@@ -1364,6 +1856,9 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 	cfg, err := withAccount(currentConfig(), req.AuthMetadata)
 	if err != nil {
+		return executorResponse{}, err
+	}
+	if err := accountCoolingError(cfg); err != nil {
 		return executorResponse{}, err
 	}
 	opts, acp := resolveExecutionOptionsForRequest(req, cfg)
@@ -1375,26 +1870,34 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		if err := checkModelLimits(cfg, opts.NativeModel); err != nil {
 			return executorResponse{}, err
 		}
-		result, err := executeNonStreamACP(req, cfg, opts)
+		search := startSearchTurn(req, cfg)
+		defer search.end()
+		result, stagedBytes, err := executeNonStreamACP(req, cfg, opts)
+		search.setConversation(result.ConversationID)
 		if err != nil {
 			return executorResponse{}, err
 		}
 		// Never expose a raw ACP session ID as conversation_id, or the next turn drops into print mode.
 		result.ConversationID = ""
-		payload, err := makeChatCompletion(req.Model, declaredTools(req.Payload), result)
+		payload, err := outputFor(req).completion(req, result, search.groundingMetadata())
 		if err != nil {
+			var pe *pluginError
+			if stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
+				return executorResponse{}, emptyResponseErrorForStaged(stagedBytes)
+			}
 			return executorResponse{}, err
 		}
 		headers := http.Header{"Content-Type": []string{"application/json"}}
 		mergeHeaders(headers, limitHeaders(cfg, opts.NativeModel))
-		return executorResponse{
-			Payload: payload,
-			Headers: headers,
-			Metadata: map[string]any{
-				"agy_status": result.Status,
-				"agy_mode":   modeACP,
-			},
-		}, nil
+		metadata := map[string]any{
+			"agy_status": result.Status,
+			"agy_mode":   modeACP,
+		}
+		if stagedBytes > 0 {
+			headers.Set(promptStagedHeader, fmt.Sprintf("%d", stagedBytes))
+			metadata["agy_prompt_staged_bytes"] = stagedBytes
+		}
+		return executorResponse{Payload: payload, Headers: headers, Metadata: metadata}, nil
 	}
 
 	run, err := prepareAgyExecution(req)
@@ -1408,21 +1911,27 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		}
 		return executorResponse{}, err
 	}
+	search := startSearchTurn(req, cfg)
+	defer search.end()
 	result, _, err := runAgyJSON(cfg, opts, run.prompt)
 	if run.cleanup != nil {
 		run.cleanup()
 	}
+	run.session.NativeID = nonEmpty(result.ConversationID, run.session.NativeID)
+	search.setConversation(run.session.NativeID)
 	if err != nil {
 		return executorResponse{}, err
 	}
-	run.session.NativeID = nonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.clientID()
+	if run.stagedBytes > 0 {
+		applyPromptUsageFloor(&result.Usage, max(run.promptBytes, run.stagedBytes))
+	}
 
-	payload, err := makeChatCompletion(req.Model, declaredTools(req.Payload), result)
+	payload, err := outputFor(req).completion(req, result, search.groundingMetadata())
 	if err != nil {
 		var pe *pluginError
-		if run.stagedBytes > 0 && errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
-			return executorResponse{}, emptyResponseErrorForStaged(run.stagedBytes)
+		if errors.As(err, &pe) && pe.Code == "empty_assistant_response" {
+			return executorResponse{}, emptyPrintResponseError(run.stagedBytes, result.DeniedActions, deniesNativeTools(cfg))
 		}
 		return executorResponse{}, err
 	}
@@ -1475,7 +1984,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		closePluginStream(streamID, classifyAgyError(err, stderr.String()))
+		closePluginStream(streamID, classifyAgyErrorForAccount(cfg, err, stderr.String()))
 		return
 	}
 	activeProcesses.add(cmd)
@@ -1486,9 +1995,14 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	session := run.session
 	out := newChatStream(req, session.clientID())
 	defer out.stopKeepalive()
+	search := startSearchTurn(req, cfg)
+	defer search.end()
+	search.setConversation(session.NativeID)
+	out.reportSearch(search)
 	updateConversationID := func(nativeID string) {
 		if nativeID = strings.TrimSpace(nativeID); nativeID != "" && nativeID != session.NativeID {
 			session.NativeID = nativeID
+			search.setConversation(nativeID)
 			out.setConversationID(session.clientID())
 		}
 	}
@@ -1504,6 +2018,14 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	var terminal *agyResult
 	var streamError string
+	var entitlementErr error
+	rememberEntitlement := func(messages ...string) {
+		for _, message := range messages {
+			if entitlementErr == nil {
+				entitlementErr = agyEntitlementError(message)
+			}
+		}
+	}
 	var streamedText strings.Builder
 	emittedLen := 0
 	isToolCallStream := false
@@ -1540,7 +2062,7 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 						toolDecisionPending = false
 					}
 				}
-				if isToolCallStream || toolDecisionPending {
+				if isToolCallStream || toolDecisionPending || streamHeldForLeadingBanner(streamedText.String(), emittedLen) {
 					continue
 				}
 
@@ -1556,17 +2078,20 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		case "result":
 			if event.Result != nil {
 				copyResult := *event.Result
+				rememberEntitlement(copyResult.Error, copyResult.Response)
 				terminal = &copyResult
 				updateConversationID(copyResult.ConversationID)
 			}
 		case "error":
+			rememberEntitlement(event.Message)
 			streamError = strings.TrimSpace(event.Message)
 			if streamError == "" {
 				streamError = "Antigravity stream failed"
 			}
 		default:
 			if event.Status != "" {
-				terminal = &agyResult{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID}
+				rememberEntitlement(event.Error, event.Response)
+				terminal = &agyResult{Status: event.Status, Response: event.Response, Error: event.Error, Usage: event.Usage, ConversationID: event.ConversationID, DeniedActions: event.DeniedActions}
 				updateConversationID(event.ConversationID)
 			}
 		}
@@ -1580,53 +2105,75 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		return
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		out.closeError(classifyAgyError(ctx.Err(), stderr.String()))
+		out.closeError(classifyAgyErrorForAccount(cfg, ctx.Err(), stderr.String()))
 		return
 	}
 	if scanErr != nil {
 		out.closeError(pRetryableError("agy_stream_error", "reading agy stream: "+scanErr.Error(), http.StatusBadGateway))
 		return
 	}
+	fullResponse := streamedText.String()
+	rememberEntitlement(fullResponse)
+	if entitlementErr != nil {
+		out.closeError(applyAgyAccountError(cfg.AccountHome, entitlementErr))
+		return
+	}
+	if terminal != nil && strings.TrimSpace(terminal.Response) != "" {
+		fullResponse = terminal.Response
+	}
+	if err := printResultError(fullResponse, stderr.String()); err != nil {
+		out.closeError(applyAgyAccountError(cfg.AccountHome, err))
+		return
+	}
 	if streamError != "" {
-		out.closeError(classifyAgyError(errors.New(streamError), stderr.String()))
+		out.closeError(classifyAgyErrorForAccount(cfg, errors.New(streamError), stderr.String()))
 		return
 	}
 	if terminal == nil {
 		if waitErr != nil {
-			out.closeError(classifyAgyError(waitErr, stderr.String()))
+			out.closeError(classifyAgyErrorForAccount(cfg, waitErr, stderr.String()))
 		} else {
 			out.closeError(pError("invalid_upstream_response", "agy stream ended without a result event", http.StatusBadGateway))
 		}
 		return
 	}
+	terminal.Usage.includePrintCache()
 	if !strings.EqualFold(terminal.Status, "SUCCESS") {
 		msg := nonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
-		out.closeError(classifyAgyError(errors.New(msg), stderr.String()))
+		out.closeError(classifyAgyErrorForAccount(cfg, errors.New(msg), stderr.String()))
 		return
 	}
 	if waitErr != nil {
-		out.closeError(classifyAgyError(waitErr, stderr.String()))
+		out.closeError(classifyAgyErrorForAccount(cfg, waitErr, stderr.String()))
 		return
 	}
-
-	fullResponse := terminal.Response
-	if fullResponse == "" {
-		fullResponse = streamedText.String()
-	}
-
-	toolCalls, isToolCall := parseToolCalls(fullResponse, declaredTools(req.Payload))
-	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
+	if strings.TrimSpace(fullResponse) == "" {
 		// agy finished without text: it burned the turn on its own built-in tools.
 		// Failing here lets the client walk its fallback chain instead of retrying
 		// an identical empty completion.
-		if run.stagedBytes > 0 {
-			out.closeError(emptyResponseErrorForStaged(run.stagedBytes))
-		} else {
-			out.closeError(emptyResponseError())
-		}
+		out.closeError(emptyPrintResponseError(run.stagedBytes, terminal.DeniedActions, deniesNativeTools(cfg)))
 		return
 	}
-	if opts.HasTools && isToolCall {
+	// The final result may complete the held deltas or trim their outer
+	// whitespace, but cannot change their content or replace delivered text.
+	var toolCalls []openAIToolCall
+	var isToolCall bool
+	if opts.HasTools && emittedLen == 0 {
+		final := strings.TrimSpace(fullResponse)
+		held := strings.TrimLeftFunc(streamedText.String(), unicode.IsSpace)
+		calls, valid, toolErr := decodeToolReply(final, declaredTools(req.Payload))
+		if toolErr != nil {
+			out.closeError(toolErr)
+			return
+		}
+		if strings.HasPrefix(final, held) || final == strings.TrimRightFunc(held, unicode.IsSpace) {
+			toolCalls, isToolCall = calls, valid
+		}
+	}
+	if run.stagedBytes > 0 {
+		applyPromptUsageFloor(&terminal.Usage, max(run.promptBytes, run.stagedBytes))
+	}
+	if isToolCall {
 		// Emit tool_calls delta chunk
 		if err := emit(map[string]any{
 			"tool_calls": toolCalls,
@@ -1651,14 +2198,10 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		return
 	}
 
-	// If it was buffered thinking it was a tool call but turned out not to be
-	if streamedText.Len() > emittedLen {
-		if err := emit(map[string]any{"content": streamedText.String()[emittedLen:]}, nil, nil); err != nil {
-			out.closeError(err)
-			return
-		}
-	} else if streamedText.Len() == 0 && terminal.Response != "" {
-		if err := emit(map[string]any{"content": terminal.Response}, nil, nil); err != nil {
+	// Flush the full result if held, or only its unsent suffix if it extends
+	// text already delivered. An inconsistent final cannot retract that text.
+	if pending, extends := strings.CutPrefix(fullResponse, streamedText.String()[:emittedLen]); extends && pending != "" {
+		if err := emit(map[string]any{"content": pending}, nil, nil); err != nil {
 			out.closeError(err)
 			return
 		}
@@ -1686,8 +2229,6 @@ const (
 	toolPrefixNone
 )
 
-var toolCallMarkers = []string{"<function_calls", "```tool_calls", "<invoke"}
-
 // toolCallPrefixState reports whether streamed text starts a tool-call block, cannot start one,
 // or is still too short to tell (e.g. a lone "`").
 func toolCallPrefixState(text string) toolPrefixState {
@@ -1696,11 +2237,11 @@ func toolCallPrefixState(text string) toolPrefixState {
 		return toolPrefixPending
 	}
 	pending := false
-	for _, marker := range toolCallMarkers {
-		if strings.HasPrefix(trimmed, marker) {
+	for _, wrapper := range toolCallWrappers {
+		if strings.HasPrefix(trimmed, wrapper.open) {
 			return toolPrefixMatch
 		}
-		if strings.HasPrefix(marker, trimmed) {
+		if strings.HasPrefix(wrapper.open, trimmed) {
 			pending = true
 		}
 	}

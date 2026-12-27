@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -17,28 +19,72 @@ import (
 // Session reuse: Antigravity only hits its prompt cache inside one session, so a finished turn stays
 // open under a fingerprint of the transcript the client will resend and the next turn continues it.
 
-const (
-	acpConvIdleTTL = 30 * time.Minute
-	acpConvMax     = 256
-)
-
 type acpConv struct {
 	client    *acpClient
 	sessionID string
 	lastUsed  time.Time
+	lastUsage *acpCacheMetricsUsage
+	// idleTTL is how long the session may sit unused before it is closed; retainConv sets it from
+	// acp_session_idle_ttl (requests with tools) or acp_oneshot_session_ttl (tool-less turns).
+	idleTTL time.Duration
+	// staged is true once any turn in this session was staged to a file or trimmed.
+	staged bool
+}
+
+func (c *acpConv) ttl() time.Duration {
+	if c.idleTTL > 0 {
+		return c.idleTTL
+	}
+	return defaultACPSessionIdleTTL
+}
+
+func (c *acpConv) expired(now time.Time) bool {
+	return now.Sub(c.lastUsed) > c.ttl()
 }
 
 var acpConvs = struct {
 	sync.Mutex
 	m map[string]*acpConv
-}{m: map[string]*acpConv{}}
+	// limit mirrors acp_session_cache_size. It lives under this lock, not configState, so an
+	// insertion and a concurrent change of the limit always agree on the cap.
+	limit int
+}{m: map[string]*acpConv{}, limit: defaultACPSessionCacheSize}
+
+// sweepConvsLocked removes expired or dead sessions other than keep and returns them for closing.
+// The caller holds acpConvs and closes the returned sessions after unlocking.
+func sweepConvsLocked(keep *acpConv, now time.Time) []*acpConv {
+	var evict []*acpConv
+	for k, v := range acpConvs.m {
+		if v != keep && (v.expired(now) || !v.client.alive()) {
+			evict = append(evict, v)
+			delete(acpConvs.m, k)
+		}
+	}
+	return evict
+}
+
+func closeConvs(convs []*acpConv) {
+	for _, v := range convs {
+		v := v
+		safeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
+	}
+}
 
 // takeConv removes the conversation stored under key, so two requests never share a live turn.
+// Expiry is enforced here as well as on insertion: after a quiet period nothing else has swept
+// the cache, and an expired session must not be resumed.
 func takeConv(key string) *acpConv {
+	now := time.Now()
 	acpConvs.Lock()
 	c := acpConvs.m[key]
 	delete(acpConvs.m, key)
+	evict := sweepConvsLocked(nil, now)
 	acpConvs.Unlock()
+	if c != nil && c.client.alive() && c.expired(now) {
+		evict = append(evict, c)
+		c = nil
+	}
+	closeConvs(evict)
 	if c == nil || !c.client.alive() {
 		return nil
 	}
@@ -46,20 +92,25 @@ func takeConv(key string) *acpConv {
 }
 
 func putConv(key string, c *acpConv) {
-	c.lastUsed = time.Now()
+	now := time.Now()
+	c.lastUsed = now
 	var evict []*acpConv
 	acpConvs.Lock()
 	if old := acpConvs.m[key]; old != nil && old != c {
 		evict = append(evict, old)
 	}
 	acpConvs.m[key] = c
-	for k, v := range acpConvs.m {
-		if v != c && (time.Since(v.lastUsed) > acpConvIdleTTL || !v.client.alive()) {
-			evict = append(evict, v)
-			delete(acpConvs.m, k)
-		}
-	}
-	for len(acpConvs.m) > acpConvMax {
+	evict = append(evict, sweepConvsLocked(c, now)...)
+	evict = append(evict, trimConvsLocked(acpConvs.limit)...)
+	acpConvs.Unlock()
+	closeConvs(evict)
+}
+
+// trimConvsLocked evicts the least recently used sessions until at most limit remain.
+// The caller holds acpConvs and closes the returned sessions after unlocking.
+func trimConvsLocked(limit int) []*acpConv {
+	var evict []*acpConv
+	for len(acpConvs.m) > limit {
 		oldestKey := ""
 		var oldest *acpConv
 		for k, v := range acpConvs.m {
@@ -70,11 +121,20 @@ func putConv(key string, c *acpConv) {
 		delete(acpConvs.m, oldestKey)
 		evict = append(evict, oldest)
 	}
-	acpConvs.Unlock()
-	for _, v := range evict {
-		v := v
-		safeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
+	return evict
+}
+
+// setConvCacheSize applies acp_session_cache_size, trimming right away when it was lowered instead
+// of at the next insertion. setConfig calls it after releasing configState.
+func setConvCacheSize(limit int) {
+	if limit <= 0 {
+		limit = defaultACPSessionCacheSize
 	}
+	acpConvs.Lock()
+	acpConvs.limit = limit
+	evict := trimConvsLocked(limit)
+	acpConvs.Unlock()
+	closeConvs(evict)
 }
 
 // restoreConv puts an unused conversation back unless a newer entry already replaced key.
@@ -105,25 +165,33 @@ func dropAllConvs() {
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	full      []acpPromptBlock
-	hasFull   bool
-	follow    []acpPromptBlock
-	reuse     *acpConv
-	scope     string
-	tools     []json.RawMessage
-	messages  []chatMessage
-	chatReq   chatCompletionRequest
-	opts      agyOptions
-	cfg       pluginConfig
-	debug     string
-	mediaRefs []string
+	canRepair     func() bool // Streaming only: false after answer text is sent.
+	full          []acpPromptBlock
+	hasFull       bool
+	follow        []acpPromptBlock
+	reuse         *acpConv
+	scope         string
+	tools         []json.RawMessage
+	messages      []chatMessage
+	chatReq       chatCompletionRequest
+	opts          agyOptions
+	cfg           pluginConfig
+	debug         string
+	cacheMetric   string
+	followupSaved int
+	mediaRefs     []string
+	// staged lists the prompt files written for this request; stagedBytes is the size of the latest.
+	staged          []string
+	stagedBytes     int
+	fullPromptBytes int
+	trimmed         bool
 }
 
 func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
 	if p.hasFull {
 		return p.full, nil
 	}
-	full, paths, err := buildACPBlocks(p.chatReq, p.opts, p.cfg)
+	full, paths, err := buildACPBlocks(p)
 	if err != nil {
 		return nil, err
 	}
@@ -140,12 +208,55 @@ func (p *acpPlan) releaseMedia() {
 	}
 }
 
+// release runs when the turn has ended, so agy has already read any staged prompt file.
+func (p *acpPlan) release() {
+	p.releaseMedia()
+	for _, path := range p.staged {
+		removeStagedPrompt(path)
+	}
+	p.staged = nil
+}
+
+// applyPromptLimit rejects or stages text over max_prompt_bytes: agy acp drops the tail of long inline input.
+func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool, paths []string) (string, error) {
+	limit := p.cfg.MaxPromptBytes
+	if limit <= 0 || len(text) <= limit {
+		return text, nil
+	}
+	kind, tools := "prompt", len(p.tools)
+	if followUp {
+		kind = "follow-up prompt"
+	}
+	if p.cfg.MaxPromptAction == promptActionError {
+		log.Printf("cliproxy-antigravity: rejecting oversized acp %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(text), limit, messages, tools, p.opts.NativeModel)
+		return "", promptTooLargeErrorWithContext(len(text), limit, messages, tools)
+	}
+	if !followUp || len(paths) > 0 {
+		text = withStagedPreamble(text)
+	}
+	path, err := writePromptFile(text)
+	if err != nil {
+		return "", pError("prompt_staging_failed", "failed to stage the oversized prompt: "+err.Error(), http.StatusInternalServerError)
+	}
+	p.staged = append(p.staged, path)
+	p.stagedBytes = len(text)
+	log.Printf("cliproxy-antigravity: staged oversized acp %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(text), limit, messages, tools, p.opts.NativeModel)
+	if followUp {
+		return followUpHandoffPrompt(path, text, tools > 0, paths...), nil
+	}
+	return fileHandoffPromptFor(path, text, tools > 0, paths...), nil
+}
+
 func convScope(cfg pluginConfig, opts agyOptions) string {
-	return cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
+	scope := cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
+	if opts.WebSearch {
+		scope += "\x00web-search"
+	}
+	return scope
 }
 
 func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPlan, error) {
-	chatReq, err := decodeChatRequest(req.Payload)
+	chatReq, err := decodeExecutorChatRequest(req, cfg.StripClientMetadata)
 	if err != nil {
 		return nil, err
 	}
@@ -160,32 +271,43 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	}
 	last := lastAssistantIndex(chatReq.Messages)
 	if last < 0 || last == len(chatReq.Messages)-1 {
+		plan.cacheMetric = "fresh"
 		convDebug(plan.debug, map[string]any{"event": "lookup", "skip": "no assistant turn", "n": len(chatReq.Messages), "src": req.SourceFormat})
 		if _, err := plan.ensureFull(); err != nil {
 			return nil, err
 		}
 		return plan, nil
 	}
+	// A turn that ended with an empty reply is kept under the whole submitted transcript, so only an
+	// exact retry of that turn resumes it. Its session already holds the new messages, but they are
+	// sent again in case agy never read them (for example a staged file that has since been removed).
+	rkey := retryKey(plan.scope, plan.tools, chatReq.Messages)
+	if conv := takeConv(rkey); conv != nil {
+		plan.cacheMetric = "retry_reuse"
+		convDebug(plan.debug, map[string]any{"event": "lookup-retry", "key": rkey[:12], "hit": true, "n": len(chatReq.Messages), "src": req.SourceFormat})
+		if err := plan.planFollowUp(conv, last, emptyRetryNote); err != nil {
+			restoreConv(rkey, conv)
+			return nil, err
+		}
+		return plan, nil
+	}
 	key := convKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
 	conv := takeConv(key)
-	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
-		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
 	if conv != nil {
-		var attachments []acpPromptBlock
-		text, err := buildFollowUpPrompt(chatReq.Messages[last+1:], len(chatReq.Tools) > 0, cfg.Workdir, &attachments)
-		if err == nil && cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == promptActionError && len(text) > cfg.MaxPromptBytes {
-			releaseMediaRefs(mediaPathsFromBlocks(attachments))
-			log.Printf("cliproxy-antigravity: rejecting oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
-			err = promptTooLargeErrorWithContext(len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools))
+		plan.cacheMetric = "lookup_reuse"
+	} else {
+		plan.cacheMetric = "full_replay"
+	}
+	if plan.debug != "" {
+		convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
+			"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
+	}
+	if conv != nil {
+		if err := plan.planFollowUp(conv, last, ""); err != nil {
+			restoreConv(key, conv)
+			return nil, err
 		}
-		if err == nil {
-			plan.reuse = conv
-			plan.follow = append([]acpPromptBlock{{"type": "text", "text": text}}, attachments...)
-			plan.mediaRefs = append(plan.mediaRefs, mediaPathsFromBlocks(attachments)...)
-			return plan, nil
-		}
-		restoreConv(key, conv)
-		return nil, err
+		return plan, nil
 	}
 	if _, err := plan.ensureFull(); err != nil {
 		return nil, err
@@ -193,12 +315,82 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 	return plan, nil
 }
 
+// emptyRetryNote prefixes the resent messages when a client retries a turn that ended empty.
+const emptyRetryNote = "[The previous attempt at this turn ended without a reply. The same messages follow again; answer them now.]\n\n"
+
+// planFollowUp continues conv with only the messages after index last, prefixed by note.
+func (p *acpPlan) planFollowUp(conv *acpConv, last int, note string) error {
+	var attachments []acpPromptBlock
+	messages := p.messages[last+1:]
+	if p.cfg.ACPReferenceRepeatedResults && len(p.tools) > 0 && note == "" && p.cfg.MaxPromptAction == promptActionStage {
+		messages, p.followupSaved = referenceBatchDuplicates(messages)
+	}
+	text, err := buildFollowUpPrompt(messages, len(p.tools) > 0, p.cfg.Workdir, &attachments)
+	if err == nil {
+		// A reused session was opened under the no-file-access policy, so a follow-up
+		// that links media must grant reading exactly those staged files.
+		paths := mediaPathsFromBlocks(attachments)
+		if len(paths) > 0 {
+			var b strings.Builder
+			b.WriteString(bridgePolicy(false, true, p.opts.WebSearch))
+			writeAttachmentPaths(&b, "Staged attachments:", paths)
+			b.WriteByte('\n')
+			note = b.String() + note
+		}
+		text, err = p.applyPromptLimit(note+text, len(p.messages)-(last+1), true, paths)
+	}
+	if err != nil {
+		releaseMediaRefs(mediaPathsFromBlocks(attachments))
+		return err
+	}
+	p.reuse = conv
+	p.follow = append([]acpPromptBlock{{"type": "text", "text": text}}, attachments...)
+	p.mediaRefs = append(p.mediaRefs, mediaPathsFromBlocks(attachments)...)
+	return nil
+}
+
+// retryKey fingerprints a whole submitted transcript for a session kept after an empty reply. The
+// scope marker keeps it apart from the keys of finished turns, which always end with a reply.
+// The new turn's content is also hashed verbatim: convKey drops whitespace so echoed replies match,
+// but a whitespace-only edit to the unanswered turn is a different request and must not reuse it.
+func retryKey(scope string, tools []json.RawMessage, messages []chatMessage) string {
+	h := sha256.New()
+	h.Write([]byte(convKey(scope+"\x00empty-retry", tools, messages)))
+	for _, m := range messages[lastAssistantIndex(messages)+1:] {
+		h.Write([]byte{0})
+		h.Write([]byte(canonContent(m.Content)))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // retainConv keeps a finished turn's session for the request that will carry this reply as history.
 func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAIToolCall, isToolCall bool) {
 	if conv == nil {
 		return
 	}
+	if len(p.tools) == 0 {
+		conv.idleTTL = p.cfg.ACPOneShotSessionTTL
+	} else {
+		conv.idleTTL = p.cfg.ACPSessionIdleTTL
+	}
+	// Mark the retained session as staged once any turn was staged or trimmed so subsequent
+	// reused follow-ups continue reporting a realistic prompt_tokens floor.
+	if p.stagedBytes > 0 || p.trimmed || (p.reuse != nil && conv == p.reuse && p.reuse.staged) {
+		conv.staged = true
+	}
 	if !isToolCall && strings.TrimSpace(reply) == "" {
+		// Closing the session would make the client's retry replay the whole history. Keep it for an
+		// exact retry of this turn only: a different follow-up must not continue a session that has
+		// already seen this turn. A first turn has no history worth keeping and is closed as before.
+		// A fresh session whose full prompt was staged holds only the file handoff, not the history
+		// (agy may never have read the file), so it cannot continue the conversation either.
+		fullPromptStaged := p.reuse == nil && len(p.staged) > 0
+		if last := lastAssistantIndex(p.messages); last >= 0 && last < len(p.messages)-1 && !fullPromptStaged {
+			key := retryKey(p.scope, p.tools, p.messages)
+			convDebug(p.debug, map[string]any{"event": "keep-after-empty", "key": key[:12], "n": len(p.messages)})
+			putConv(key, conv)
+			return
+		}
 		safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
 		return
 	}
@@ -211,9 +403,24 @@ func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAITool
 	}
 	history := append(append([]chatMessage(nil), p.messages...), assistant)
 	key := convKey(p.scope, p.tools, history)
-	convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),
-		"scope": p.scope, "msgs": describeMessages(history)})
+	if p.debug != "" {
+		convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),
+			"scope": p.scope, "msgs": describeMessages(history)})
+	}
 	putConv(key, conv)
+}
+
+// usageFloorBytes returns the full prompt byte size to enforce as a prompt_tokens
+// floor when this turn (or its reused session) was staged or trimmed, or 0 otherwise.
+func (p *acpPlan) usageFloorBytes(conv *acpConv) int {
+	if p == nil {
+		return 0
+	}
+	reusedStaged := p.reuse != nil && conv == p.reuse && p.reuse.staged
+	if p.stagedBytes == 0 && !p.trimmed && !reusedStaged {
+		return 0
+	}
+	return max(p.fullPromptBytes, p.stagedBytes, chatRequestBytes(p.chatReq))
 }
 
 func lastAssistantIndex(messages []chatMessage) int {
@@ -231,7 +438,7 @@ func startsWithSlash(text string) bool {
 
 func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, attachments *[]acpPromptBlock) (string, error) {
 	if !hasTools && len(messages) == 1 && canonRole(messages[0].Role) == "user" {
-		content, err := messageContent(messages[0].Content, workdir, attachments)
+		content, err := messageContent(messages[0].Content, workdir, attachments, nil, true)
 		if err != nil {
 			return "", err
 		}
@@ -242,7 +449,7 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 	}
 	var b strings.Builder
 	for i, msg := range messages {
-		content, err := messageContent(msg.Content, workdir, attachments)
+		content, err := messageContent(msg.Content, workdir, attachments, nil, true)
 		if err != nil {
 			return "", fmt.Errorf("message %d: %w", i+1, err)
 		}
@@ -264,6 +471,25 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 	return b.String(), nil
 }
 
+// followUpHandoffPrompt is sent on a reused session, which already holds the tool contract and history.
+func followUpHandoffPrompt(path, staged string, hasTools bool, mediaPaths ...string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "READ THIS FIRST: the next messages of this conversation (%d bytes) are stored in the file %s .\n", len(staged), path)
+	writeReadPlan(&b, path, staged, mediaPaths)
+	if len(mediaPaths) == 0 {
+		b.WriteString("The bridge wrote this file for this turn, so it is the one exception to the earlier rule against reading files.\n")
+	} else {
+		b.WriteString("Only this request file and the listed attachments are exceptions to the earlier file restriction for this turn.\n")
+	}
+	if hasTools {
+		b.WriteString("Then continue the conversation from those messages. When a client tool call is required reply ONLY with the <function_calls> block as instructed earlier.\n")
+	} else {
+		b.WriteString("Then continue the conversation from those messages and answer directly without leaving the reply empty.\n")
+	}
+	writeHandoffRestriction(&b, mediaPaths)
+	return b.String()
+}
+
 // convKey fingerprints a transcript. It ignores what proxies rewrite on the way back (tool call IDs,
 // whitespace, argument key order, text-vs-block content) so a client's echo matches what was sent.
 func convKey(scope string, tools []json.RawMessage, messages []chatMessage) string {
@@ -273,8 +499,15 @@ func convKey(scope string, tools []json.RawMessage, messages []chatMessage) stri
 		h.Write([]byte{0})
 	}
 	write(scope)
-	for _, t := range tools {
-		write(canonJSON(t))
+	// A client may enumerate the same functions in a different order on each turn.
+	// Sort only the fingerprint, never the prompt or the transcript itself.
+	specs := make([]string, len(tools))
+	for i, t := range tools {
+		specs[i] = canonJSON(t)
+	}
+	sort.Strings(specs)
+	for _, spec := range specs {
+		write(spec)
 	}
 	write("\x1e")
 	for _, m := range messages {
@@ -354,7 +587,9 @@ func canonToolCalls(raw json.RawMessage) []string {
 // canonJSON re-encodes JSON with sorted object keys; invalid JSON is returned trimmed.
 func canonJSON(raw json.RawMessage) string {
 	var v any
-	if json.Unmarshal(raw, &v) != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // Schema limits and tool arguments can exceed float64 precision.
+	if !json.Valid(raw) || dec.Decode(&v) != nil {
 		return strings.TrimSpace(string(raw))
 	}
 	out, _ := json.Marshal(v)

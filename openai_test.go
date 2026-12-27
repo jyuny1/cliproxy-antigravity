@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,7 +22,9 @@ func testChatPrompt(t *testing.T, payload []byte, nativeID, workdir string) (str
 	if err != nil {
 		return "", err
 	}
-	return buildChatPrompt(req, nativeID, workdir)
+	prompt, refs, err := buildChatPromptTracked(req, nativeID, workdir)
+	releaseMediaRefs(refs)
+	return prompt, err
 }
 
 func TestBuildPromptPreservesConversationRoles(t *testing.T) {
@@ -143,7 +147,7 @@ func TestMakeChatCompletionRejectsEmptyResponse(t *testing.T) {
 }
 
 func TestMakeChatCompletionMapsToolCalls(t *testing.T) {
-	raw, err := makeChatCompletion("gemini-3.8-flash-high", declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"search"}}]}`)), agyResult{
+	raw, err := makeChatCompletion("gemini-3.8-flash-high", declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"search","parameters":{"properties":{"query":{"type":"string"}}}}}]}`)), agyResult{
 		Status:   "SUCCESS",
 		Response: "<function_calls>\n<invoke name=\"search\">\n<parameter name=\"query\">golang</parameter>\n</invoke>\n</function_calls>",
 	})
@@ -330,10 +334,10 @@ func TestResolveToolNameSkipsAmbiguousNamespace(t *testing.T) {
 }
 
 func TestParseToolCallsRewritesAlias(t *testing.T) {
-	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"subagent"}}]}`))
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"subagent","parameters":{"properties":{"agent":{"type":"string"}}}}}]}`))
 	raw, err := makeChatCompletion("agy/test", tools, agyResult{
 		Status:   "SUCCESS",
-		Response: "<invoke name=\"Agent\">\n<parameter name=\"agent\">scout</parameter>\n</invoke>",
+		Response: "<function_calls>\n<invoke name=\"Agent\">\n<parameter name=\"agent\">scout</parameter>\n</invoke>\n</function_calls>",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -488,7 +492,7 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 					"type": "function",
 					"function": {
 						"name": "bash",
-						"arguments": "{\"cmd\":\"ls\"}"
+						"arguments": "{\"cmd\":\"ls\",\"note\":\"\\r\\nline\\r\\n\"}"
 					}
 				}
 			]}
@@ -502,7 +506,8 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 					"parameters": {
 						"type": "object",
 						"properties": {
-							"cmd": {"type": "string"}
+							"cmd": {"type": "string"},
+							"note": {"type": "string"}
 						}
 					}
 				}
@@ -520,19 +525,19 @@ func TestBuildChatPromptCompactsToolsAndToolCalls(t *testing.T) {
 	if strings.Contains(prompt, "\n\t") || strings.Contains(prompt, "\n\t\t") {
 		t.Fatalf("expected tools/tool_calls JSON to be compacted, got:\n%s", prompt)
 	}
-	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, "<invoke name=\"bash\" id=\"call_1\">\n<parameter name=\"cmd\">ls</parameter>\n</invoke>") {
+	if !strings.Contains(prompt, `"name":"bash"`) || !strings.Contains(prompt, "<invoke name=\"bash\" id=\"call_1\">\n<parameter name=\"cmd\">ls</parameter>\n<parameter name=\"note\">\n\r\nline\r\n\n</parameter>\n</invoke>") {
 		t.Fatalf("expected compacted tool schema and tool call in prompt:\n%s", prompt)
 	}
 }
 
 func TestFileHandoffPromptOmitsToolFenceWhenNoTools(t *testing.T) {
-	withoutTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, false)
+	withoutTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", false)
 	if strings.Contains(withoutTools, "function_calls") {
-		t.Fatalf("did not expect tool_calls instructions when hasTools=false: %s", withoutTools)
+		t.Fatalf("did not expect function_calls instructions when hasTools=false: %s", withoutTools)
 	}
-	withTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", 1234, true)
+	withTools := fileHandoffPromptFor("/tmp/cliproxy-prompts/turn-1/prompt.txt", "hi\n", true)
 	if !strings.Contains(withTools, "function_calls") {
-		t.Fatalf("expected tool_calls instructions when hasTools=true: %s", withTools)
+		t.Fatalf("expected function_calls instructions when hasTools=true: %s", withTools)
 	}
 }
 
@@ -569,10 +574,11 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	staged, err := buildChatPromptFor(req, "", "", true)
+	prompt, err := buildChatPrompt(req, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	staged := withStagedPreamble(prompt)
 	if !strings.Contains(staged, bridgeReadPolicyStaged) {
 		t.Fatal("staged prompt does not use the staged read policy")
 	}
@@ -584,14 +590,59 @@ func TestStagedPromptKeepsContractAndReadPolicy(t *testing.T) {
 	if toolIdx < 0 || msgIdx < 0 || toolIdx > msgIdx {
 		t.Fatalf("tool contract must lead the staged file (%d vs %d)", toolIdx, msgIdx)
 	}
-	if !strings.Contains(string(mustHandoff(t)), "Do not read any other file") {
+	if !strings.Contains(fileHandoffPromptFor(filepath.Join(promptStagingDir(), "prompt_x.txt"), "hi\n", true), "Do not read any other file") {
 		t.Fatal("handoff does not forbid reading other files")
 	}
 }
 
-func mustHandoff(t *testing.T) string {
-	t.Helper()
-	return fileHandoffPrompt(filepath.Join(promptStagingDir(), "prompt_x.txt"), 1234)
+// The handoff lists read_file ranges that cover every line once, each within agy's per-call limits.
+func TestStagedReadChunksCoverFileWithinReadLimits(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 3000; i++ {
+		fmt.Fprintf(&b, "line %d %s\n", i, strings.Repeat("x", i%300))
+	}
+	long := strings.Repeat("y", 100000)
+	text := b.String() + long + "\n" + "tail\n"
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+
+	next, longParts := 1, 0
+	for _, c := range stagedReadChunks(text) {
+		if c.start == 3001 {
+			if c.end != 3001 || c.offset != longParts*agyReadMaxBytes {
+				t.Fatalf("unexpected split chunk %+v", c)
+			}
+			longParts++
+			if c.offset+agyReadMaxBytes >= len("3001: ")+len(long)+1 {
+				next = c.start + 1
+			}
+			continue
+		}
+		if c.start != next || c.end < c.start || c.end-c.start+1 > agyReadMaxLines {
+			t.Fatalf("chunk %+v does not continue at line %d within %d lines", c, next, agyReadMaxLines)
+		}
+		size := 0
+		for n := c.start; n <= c.end; n++ {
+			size += len(fmt.Sprint(n)) + 2 + len(lines[n-1]) + 1
+		}
+		if size > agyReadMaxBytes {
+			t.Fatalf("chunk %+v renders %d bytes, over %d", c, size, agyReadMaxBytes)
+		}
+		next = c.end + 1
+	}
+	if next != len(lines)+1 || longParts != 3 {
+		t.Fatalf("chunks end at line %d of %d with %d long-line parts", next-1, len(lines), longParts)
+	}
+	handoff := fileHandoffPromptFor("/tmp/p.txt", text, true)
+	if !strings.Contains(handoff, "StartLine=3001 EndLine=3001 ByteOffset=92160") || !strings.Contains(handoff, "in parallel") {
+		t.Fatalf("handoff misses the explicit read plan:\n%s", handoff)
+	}
+	if followUp := followUpHandoffPrompt("/tmp/p.txt", text, true); !strings.Contains(followUp, "StartLine=3001 EndLine=3001 ByteOffset=92160") {
+		t.Fatalf("follow-up handoff misses the explicit read plan:\n%s", followUp)
+	}
+	huge := strings.Repeat("\n", (maxReadPlanCalls+1)*agyReadMaxLines)
+	if handoff := fileHandoffPromptFor("/tmp/p.txt", huge, true); strings.Contains(handoff, "StartLine=") || !strings.Contains(handoff, "keep reading") || len(handoff) > 4096 {
+		t.Fatalf("oversized read plan was not replaced by the short instruction (%d bytes)", len(handoff))
+	}
 }
 
 // count_tokens must reflect the conversation, not the short handoff.
@@ -698,6 +749,42 @@ func TestWritePromptFileIsolatesEachTurn(t *testing.T) {
 	}
 	removeStagedPrompt(first)
 	removeStagedPrompt(second)
+	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staging root not empty: %v", entries)
+	}
+}
+
+// The sweep removes abandoned directories but never one a running turn still reads.
+func TestWritePromptFileSweepSkipsActiveTurns(t *testing.T) {
+	useTempStagingDir(t)
+	active, err := writePromptFile("long turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	abandoned := filepath.Join(promptStagingDir(), "turn-abandoned")
+	if err := os.Mkdir(abandoned, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	for _, dir := range []string{filepath.Dir(active), abandoned} {
+		if err := os.Chtimes(dir, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	next, err := writePromptFile("another request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(active); err != nil {
+		t.Fatalf("sweep removed the staged prompt of a running turn: %v", err)
+	}
+	if _, err := os.Stat(abandoned); !os.IsNotExist(err) {
+		t.Fatalf("abandoned staging directory was not swept: %v", err)
+	}
+
+	removeStagedPrompt(active)
+	removeStagedPrompt(next)
 	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
 		t.Fatalf("staging root not empty: %v", entries)
 	}
@@ -995,9 +1082,150 @@ func TestExecuteStreamKillsSilentAgyOnKeepaliveError(t *testing.T) {
 	}
 }
 
+const typedEditTool = `{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"}}}}}`
+
+const malformedEditCall = `<function_calls><invoke name="edit"><parameter name="change">{"text":"line one
+line two"}</parameter></invoke></function_calls>`
+
+func TestMalformedToolCallNonStreaming(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
+	for name, render := range map[string]func(agyResult, []json.RawMessage) ([]byte, error){
+		"OpenAI": func(result agyResult, tools []json.RawMessage) ([]byte, error) {
+			return makeChatCompletion("m", tools, result)
+		},
+		"Gemini": func(result agyResult, tools []json.RawMessage) ([]byte, error) {
+			return makeGeminiResponse("m", tools, result, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, response := range []string{echoCall + echoSuffix, malformedEditCall, strings.TrimSuffix(malformedEditCall, "</function_calls>"), `<function_calls><invoke name="edit"><parameter name="change">{"text":"</function_calls>private text`} {
+				payload, err := render(agyResult{Response: response}, tools)
+				if err == nil || asPluginError(err).Code != "invalid_tool_call" || strings.Contains(err.Error(), "line one") || len(payload) != 0 {
+					t.Fatalf("expected an error without raw arguments; got err=%v payload=%s", err, payload)
+				}
+			}
+			for _, response := range []string{"Example: " + malformedEditCall, "<function_calls> is the opening tag.", "<function_calls>\nExample markup\n</function_calls>"} {
+				if _, err := render(agyResult{Response: response}, tools); err != nil {
+					t.Fatalf("ordinary prose rejected: %v", err)
+				}
+			}
+			if _, err := render(agyResult{Response: malformedEditCall}, nil); err != nil {
+				t.Fatalf("markup with no client tools should stay text: %v", err)
+			}
+		})
+	}
+}
+
+func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	const wrapper = `<function_calls><invoke name="sample"></invoke></function_calls>`
+	const prefix = `<function_calls>`
+	const withNote = wrapper + "\nA plain note."
+	const withChineseNote = wrapper + "\n连同前面建立的 Design System，現在準備繪製 Detail Views。"
+	const parameter = `<function_calls><invoke name="sample"><parameter name="label">`
+	const parameterEnd = `</parameter></invoke></function_calls>`
+	const toolPayload = `{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"label":{"type":"string"}}}}},` + typedEditTool + `]}`
+	for _, tt := range []struct {
+		name, delta, final, content string
+		calls                       int
+		errCode                     string
+	}{
+		{name: "sent prose cannot become a call", delta: "A plain note.", final: wrapper, content: "A plain note."},
+		{name: "held delta disagrees with final call", delta: prefix + " ", final: wrapper, content: wrapper},
+		{name: "final completes held call", delta: prefix, final: wrapper, calls: 1},
+		{name: "final trims leading whitespace from held prefix", delta: " \n" + prefix, final: wrapper, calls: 1},
+		{name: "final trims outer whitespace from complete held call", delta: "\n" + wrapper + "\r\n", final: wrapper, calls: 1},
+		{name: "final changes whitespace inside held parameter", delta: parameter + "note ", final: parameter + "note" + parameterEnd, content: parameter + "note" + parameterEnd},
+		{name: "final only call", final: wrapper, calls: 1},
+		{name: "malformed typed call", delta: prefix, final: malformedEditCall, errCode: "invalid_tool_call"},
+		{name: "malformed final differs from held call", delta: parameter + "different", final: malformedEditCall, errCode: "invalid_tool_call"},
+		{name: "final only prose", final: "A plain note.", content: "A plain note."},
+		{name: "blank final falls back to delta call", delta: wrapper, final: " \n", calls: 1},
+		{name: "blank final falls back to sent prose", delta: "A plain note.", final: " \n", content: "A plain note."},
+		{name: "held wrapper followed by simulated result", delta: wrapper, final: wrapper + echoSuffix, errCode: "invalid_tool_call"},
+		{name: "held wrapper strips final trailing prose", delta: wrapper, final: withNote, calls: 1},
+		{name: "held wrapper with chinese trailing prose", delta: withChineseNote, final: withChineseNote, calls: 1},
+		{name: "held wrapper trims trailing space after prose", delta: withNote + "\n", final: withNote, calls: 1},
+		{name: "malformed held wrapper with trailing prose", delta: prefix, final: malformedEditCall + "\nA plain note.", errCode: "invalid_tool_call"},
+		{name: "held prefix replaced by terminal text", delta: prefix, final: "A plain note.", content: "A plain note."},
+		{name: "sent prose extended by final suffix", delta: "A plain", final: "A plain note.", content: "A plain note."},
+		{name: "sent prose not repeated", delta: "A plain note.", final: "A plain note.", content: "A plain note."},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "agy")
+			delta, err := json.Marshal(map[string]any{"event": "step_update", "step_update": map[string]any{"step_type": "agent_response", "text_delta": tt.delta}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := json.Marshal(map[string]any{"event": "result", "result": agyResult{Status: "SUCCESS", Response: tt.final}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/sh\ncat >/dev/null\ncat <<'NDJSON'\n" + string(delta) + "\n" + string(result) + "\nNDJSON\n"
+			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+			t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+			var content strings.Builder
+			var calls int
+			var finish string
+			var closed bool
+			var closeErr error
+			chatStreamEmitChunk = func(_ string, raw []byte) error {
+				payload := strings.TrimSpace(strings.TrimPrefix(string(raw), "data: "))
+				if payload == "[DONE]" {
+					return nil
+				}
+				var chunk struct {
+					Choices []struct {
+						Delta struct {
+							Content   string           `json:"content"`
+							ToolCalls []openAIToolCall `json:"tool_calls"`
+						} `json:"delta"`
+						Finish string `json:"finish_reason"`
+					} `json:"choices"`
+				}
+				if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+					return err
+				}
+				for _, choice := range chunk.Choices {
+					content.WriteString(choice.Delta.Content)
+					calls += len(choice.Delta.ToolCalls)
+					if choice.Finish != "" {
+						finish = choice.Finish
+					}
+				}
+				return nil
+			}
+			chatStreamClose = func(_ string, err error) { closed, closeErr = true, err }
+			executeStream(rpcExecutorRequest{StreamID: "s-terminal", Model: "agy/default", Payload: []byte(toolPayload)}, agyExecution{
+				cfg:    pluginConfig{BinaryPath: bin, PrintTimeout: "3s"},
+				opts:   agyOptions{HasTools: true, OutputFormat: "stream-json"},
+				prompt: "hi",
+			})
+			if tt.errCode != "" {
+				if !closed || closeErr == nil || asPluginError(closeErr).Code != tt.errCode || content.Len() != 0 || calls != 0 || finish != "" {
+					t.Fatalf("expected only %s; got closed=%v err=%v content=%q calls=%d finish=%q", tt.errCode, closed, closeErr, content.String(), calls, finish)
+				}
+				return
+			}
+			wantFinish := "stop"
+			if tt.calls > 0 {
+				wantFinish = "tool_calls"
+			}
+			if !closed || closeErr != nil || content.String() != tt.content || calls != tt.calls || finish != wantFinish {
+				t.Fatalf("closed=%v err=%v: got content=%q calls=%d finish=%q; want content=%q calls=%d finish=%q", closed, closeErr, content.String(), calls, finish, tt.content, tt.calls, wantFinish)
+			}
+		})
+	}
+}
+
 func TestParseToolCallsInvokeFormat(t *testing.T) {
 	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"},"timeout":{"type":"number"},"mode":{"enum":["42"]},"pattern":{"anyOf":[{"type":"string"}]}}}}}]}`))
-	response := "<function_calls>\n<invoke name=\"Bash\">\n<parameter name=\"command\">rg -n 'version\\s*=' \"a b\"\necho done</parameter>\n<parameter name=\"timeout\">30</parameter>\n</invoke>\n<invoke name=\"bash\" id=\"call_1\">\n<parameter name=\"command\">printf '</invoke>'</parameter>\n<parameter name=\"mode\">42</parameter>\n<parameter name=\"pattern\">7</parameter>\n</invoke>\n</function_calls>\nSee <invoke name=\"bash\"></invoke>"
+	response := "<function_calls>\n<invoke name=\"Bash\">\n<parameter name=\"command\">rg -n 'version\\s*=' \"a b\"\necho done</parameter>\n<parameter name=\"timeout\">30</parameter>\n</invoke>\n<invoke name=\"bash\" id=\"call_1\">\n<parameter name=\"command\">printf '</invoke>'</parameter>\n<parameter name=\"mode\">42</parameter>\n<parameter name=\"pattern\">7</parameter>\n</invoke>\n</function_calls>"
 	calls, ok := parseToolCalls(response, tools)
 	if !ok || len(calls) != 2 {
 		t.Fatalf("expected two calls, got ok=%v calls=%v", ok, calls)
@@ -1011,7 +1239,946 @@ func TestParseToolCallsInvokeFormat(t *testing.T) {
 	if _, ok := parseToolCalls(`Example: <invoke name="bash"></invoke>`, tools); ok {
 		t.Fatal("a block quoted inside prose must stay text")
 	}
-	if calls, ok := parseToolCalls("Running it:\n```tool_calls\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>\n```", tools); !ok || calls[0].Function.Arguments != `{"command":"ls"}` {
+	if calls, ok := parseToolCalls("```tool_calls\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>\n```", tools); !ok || calls[0].Function.Arguments != `{"command":"ls"}` {
 		t.Fatalf("the earlier ```tool_calls fence must still parse, got ok=%v calls=%v", ok, calls)
 	}
+}
+
+func TestParseToolCallsDecodesOnlyKnownParameterKinds(t *testing.T) {
+	for _, tt := range []struct{ name, schema, value, want string }{
+		{"allOf string", `{"allOf":[{"type":"string"}]}`, `true`, `"true"`},
+		{"allOf numeric with untyped branch", `{"allOf":[{"description":"count"},{"type":"integer"}]}`, `123`, `123`},
+		{"allOf narrows a union", `{"type":["string","integer"],"allOf":[{"type":"string"}]}`, `123`, `"123"`},
+		{"unresolved reference", `{"$ref":"#/$defs/label"}`, `123`, `"123"`},
+		{"description only", `{"description":"label"}`, `123`, `"123"`},
+		{"unconstrained union branch", `{"anyOf":[{"type":"integer"},{}]}`, `123`, `"123"`},
+		{"declared boolean", `{"type":"boolean"}`, `true`, `true`},
+		{"nullable integer", `{"type":["integer","null"]}`, `null`, `null`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"value":` + tt.schema + `}}}}]}`))
+			response := `<function_calls><invoke name="sample"><parameter name="value">` + tt.value + `</parameter></invoke></function_calls>`
+			calls, ok := parseToolCalls(response, tools)
+			if !ok || len(calls) != 1 || calls[0].Function.Arguments != `{"value":`+tt.want+`}` {
+				t.Fatalf("expected value %s, got ok=%v calls=%v", tt.want, ok, calls)
+			}
+		})
+	}
+}
+
+func TestParseToolCallsRejectsMalformedTypedScalars(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"count":{"type":"integer"},"flag":{"type":"boolean"}}}}}]}`))
+	for name, param := range map[string]string{
+		"integer as text":   `<parameter name="count">oops</parameter>`,
+		"integer as string": `<parameter name="count">"42"</parameter>`,
+		"empty integer":     `<parameter name="count"></parameter>`,
+		"boolean as text":   `<parameter name="flag">True</parameter>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			response := `<function_calls><invoke name="sample">` + param + `</invoke></function_calls>`
+			if calls, ok := parseToolCalls(response, tools); ok || len(calls) != 0 {
+				t.Fatalf("expected text, got ok=%v calls=%v", ok, calls)
+			}
+		})
+	}
+}
+
+func TestBuildChatPromptKeepsUndecodableToolArguments(t *testing.T) {
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"hi"},
+		{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf '\\x'\"}"}}]}],
+		"tools":[{"type":"function","function":{"name":"bash"}}]}`)
+	req, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := buildChatPrompt(req, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The undecodable call is replayed as its original JSON, escaped once more.
+	if !strings.Contains(prompt, `printf '\\x'`) || strings.Contains(prompt, `<invoke name="bash"`) {
+		t.Fatalf("undecodable arguments were dropped from replay:\n%s", prompt)
+	}
+}
+
+func TestParseToolCallsTrimsOneBoundaryLineBreak(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"path":{"type":"string"}}}}}]}`))
+	for _, tt := range []struct{ name, value, want string }{
+		{"LF", "\n/tmp/a\n", "/tmp/a"},
+		{"CRLF", "\r\n/tmp/a\r\n", "/tmp/a"},
+		{"extra line breaks and spaces", "\r\n\n  a\nb  \r\n\n", "\n  a\nb  \r\n"},
+		{"spaces and tabs", " \ta\t ", " \ta\t "},
+		{"opening only", "\na", "a"},
+		{"closing only", "a\n", "a"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			response := `<function_calls><invoke name="sample"><parameter name="path">` + tt.value + `</parameter></invoke></function_calls>`
+			calls, ok := parseToolCalls(response, tools)
+			if !ok || len(calls) != 1 {
+				t.Fatalf("expected one call, got ok=%v calls=%v", ok, calls)
+			}
+			var args map[string]string
+			if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil || args["path"] != tt.want {
+				t.Fatalf("got path %q, err=%v; want %q", args["path"], err, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseToolCallsWrapperValidation(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"label":{"type":"string"}}}}},{"type":"function","function":{"name":"no_args"}}]}`))
+	const invoke = `<invoke name="sample"></invoke>`
+	const opening = `<function_calls>`
+	const closing = `</function_calls>`
+	if calls, ok := parseToolCalls("```tool_calls\r\n"+invoke+"\r\n```", tools); !ok || len(calls) != 1 {
+		t.Fatalf("expected the legacy fence with CRLF to parse, got ok=%v calls=%v", ok, calls)
+	}
+	for name, response := range map[string]string{
+		"XML example in prose":    "Example: " + opening + invoke + closing,
+		"fenced example in prose": "Example:\n```tool_calls\n" + invoke + "\n```",
+		"unwrapped invoke":        invoke,
+		"unclosed XML wrapper":    opening + invoke,
+		"unclosed fence":          "```tool_calls\n" + invoke,
+		"inline fence opening":    "```tool_calls" + invoke + "\n```",
+		"inline fence closing":    "```tool_calls\n" + invoke + "```",
+		"incomplete second call":  opening + invoke + `<invoke name="sample">` + closing,
+		"unknown second tool":     opening + invoke + `<invoke name="other"></invoke>` + closing,
+		"malformed parameter":     opening + invoke + `<invoke name="sample"><parameter name="label">note </parameter> more text</parameter></invoke>` + closing,
+		"duplicate parameter":     opening + invoke + `<invoke name="sample"><parameter name="label">one</parameter><parameter name="label">two</parameter></invoke>` + closing,
+		"undeclared parameter":    opening + invoke + `<invoke name="sample"><parameter name="extra">note</parameter></invoke>` + closing,
+		"no parameters declared":  opening + invoke + `<invoke name="no_args"><parameter name="label">note</parameter></invoke>` + closing,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if calls, ok := parseToolCalls(response, tools); ok || len(calls) != 0 {
+				t.Fatalf("expected text, got ok=%v calls=%v", ok, calls)
+			}
+		})
+	}
+}
+
+func TestParseToolCallsLeavesJSONExamplesAsText(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"sample"}}]}`))
+	const object = `{"name":"sample","arguments":{"label":"a note"}}`
+	for _, response := range []string{object, "```tool_calls\n" + object + "\n```", "```tool_calls\n[" + object + "]\n```"} {
+		if calls, ok := parseToolCalls(response, tools); ok || len(calls) != 0 {
+			t.Errorf("expected %q as text, got ok=%v calls=%v", response, ok, calls)
+		}
+	}
+}
+
+func TestParseToolCallsRejectsMalformedContainerParameters(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"record":{"type":"object"},"items":{"type":"array"},"either":{"anyOf":[{"type":"object"},{"type":"array"}]},"note":{"type":["string","object"]},"count":{"oneOf":[{"type":"number"},{"type":"object"}]},"requiredRecord":{"type":"object","anyOf":[{"required":["label"]}]},"nullableRecord":{"type":["object","null"]},"unconstrainedChoice":{"anyOf":[{"type":"object"},{}]},"onlyRecord":{"type":["object","array"],"allOf":[{"type":"object"}]}}}}}]}`))
+	const first = `<invoke name="sample"></invoke>`
+	for _, tt := range []struct{ name, param, value, want string }{
+		{"empty object", "record", "", ""},
+		{"unfinished object", "record", `{"label":`, ""},
+		{"unfinished array", "items", `["label"`, ""},
+		{"array instead of object", "record", `[]`, ""},
+		{"object instead of array", "items", `{}`, ""},
+		{"quoted object", "record", `"{}"`, ""},
+		{"scalar instead of container", "either", `5`, ""},
+		{"string alternative stays verbatim", "note", "  {note \\s  ", `{"note":"  {note \\s  "}`},
+		{"number alternative stays numeric", "count", `5`, `{"count":5}`},
+		{"malformed object with an untyped subschema", "requiredRecord", `{"label":`, ""},
+		{"malformed nullable object", "nullableRecord", `{"label":`, ""},
+		{"null alternative stays null", "nullableRecord", `null`, `{"nullableRecord":null}`},
+		{"unconstrained alternative allows text", "unconstrainedChoice", `note`, `{"unconstrainedChoice":"note"}`},
+		{"allOf keeps the allowed container", "onlyRecord", `{}`, `{"onlyRecord":{}}`},
+		{"allOf rejects the excluded container", "onlyRecord", `[]`, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			response := `<function_calls>` + first + `<invoke name="sample"><parameter name="` + tt.param + `">` + tt.value + `</parameter></invoke></function_calls>`
+			calls, ok := parseToolCalls(response, tools)
+			if tt.want == "" {
+				if ok || len(calls) != 0 {
+					t.Fatalf("expected the entire batch to stay text, got ok=%v calls=%v", ok, calls)
+				}
+			} else if !ok || len(calls) != 2 || calls[1].Function.Arguments != tt.want {
+				t.Fatalf("expected two calls and %s as the second call's arguments, got ok=%v calls=%v", tt.want, ok, calls)
+			}
+		})
+	}
+}
+
+func TestParseToolCallsNestedStringSchemas(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"ask_user","parameters":{"properties":{"message":{"type":"string"},"requestedSchema":{"type":"object","properties":{"db":{"type":"string"}}},"items":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"}}}},"paths":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"count":{"type":"integer","description":"number, not a \"string\""},"note":{"type":"string"}}}}}]}`))
+	response := "<function_calls>\n" +
+		"<invoke name=\"ask_user\">\n" +
+		"<parameter name=\"message\">Pick one</parameter>\n" +
+		"<parameter name=\"requestedSchema\">{\"properties\":{\"db\":{\"type\":\"string\"}}}</parameter>\n" +
+		"<parameter name=\"items\">[{\"label\":\"first\"}]</parameter>\n" +
+		"<parameter name=\"paths\">[\"src\",\"test\"]</parameter>\n" +
+		"<parameter name=\"count\">5</parameter>\n" +
+		"<parameter name=\"note\">{\"keep\":\"as string\"}</parameter>\n" +
+		"</invoke>\n" +
+		"</function_calls>"
+
+	calls, ok := parseToolCalls(response, tools)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("expected one call, got ok=%v calls=%v", ok, calls)
+	}
+	const want = `{"count":5,"items":[{"label":"first"}],"message":"Pick one","note":"{\"keep\":\"as string\"}","paths":["src","test"],"requestedSchema":{"properties":{"db":{"type":"string"}}}}`
+	if got := calls[0].Function.Arguments; got != want {
+		t.Fatalf("arguments:\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestWithStagedPreambleKeepsMediaReadPolicy(t *testing.T) {
+	media := bridgePreamble(false, true, false) + "hello"
+	staged := withStagedPreamble(media)
+	if !strings.HasPrefix(staged, bridgePreamble(true, true, false)) {
+		t.Fatal("media prompt did not upgrade to the staged+media read policy")
+	}
+	if !strings.HasSuffix(staged, "hello") {
+		t.Fatal("media prompt body changed while upgrading its read policy")
+	}
+
+	resumed := bridgeReadPolicyMedia + "hi"
+	if got := withStagedPreamble(resumed); !strings.HasPrefix(got, bridgeReadPolicyStagedMedia) || !strings.HasSuffix(got, "hi") {
+		t.Fatal("resumed media prompt did not upgrade its read policy")
+	}
+
+	plain := bridgePreamble(false, false, false) + "hi"
+	if got := withStagedPreamble(plain); !strings.HasPrefix(got, bridgePreamble(true, false, false)) {
+		t.Fatal("plain prompt did not upgrade to the staged read policy")
+	}
+}
+
+func TestOversizedPrintPromptFetchesMediaOnceAndAllowsItsPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub is a shell script")
+	}
+	useTempStagingDir(t)
+	workdir := t.TempDir()
+	binary := filepath.Join(workdir, "agy")
+	// Check the files from the child process, before executor cleanup runs.
+	const stub = `#!/bin/sh
+set -eu
+handoff=$(cat)
+request=$(printf '%s\n' "$handoff" | sed -n 's/^- read_file Path=\(.*\) StartLine=.*/\1/p' | sed -n '1p')
+media=$(printf '%s\n' "$handoff" | sed -n 's/^- "\(.*\.txt\)"$/\1/p')
+image=$(printf '%s\n' "$handoff" | sed -n 's/^- "\(.*\.png\)"$/\1/p')
+if [ -z "$request" ] || [ -z "$media" ] || [ -z "$image" ]; then exit 10; fi
+printf '%s\n' "$handoff" | grep -F 'After reading the request, read only the attachments listed below' >/dev/null
+if printf '%s\n' "$handoff" | grep -F 'Do not read any other file.' >/dev/null; then exit 11; fi
+grep -F 'only the files listed under Staged attachments' "$request" >/dev/null
+grep -F -- "- \"$media\"" "$request" >/dev/null
+grep -F -- "- \"$image\"" "$request" >/dev/null
+grep -F -- "@$media" "$request" >/dev/null
+[ "$(cat "$media")" = 'attachment contents' ]
+[ "$(cat "$image")" = 'inline image bytes' ]
+printf '%s\n' "$request" > seen-request
+printf '%s\n' '{"status":"SUCCESS","response":"read both attachments"}'
+`
+	if err := os.WriteFile(binary, []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	setConfig(pluginConfig{BinaryPath: binary, Mode: modePrint, Workdir: workdir, MaxPromptBytes: 20000})
+	t.Cleanup(func() { setConfig(defaultConfig()) })
+
+	fetches := 0
+	prev := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		fetches++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       io.NopCloser(strings.NewReader("attachment contents\n")),
+		}, nil
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = prev })
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"` +
+		strings.Repeat("x", 30000) + `"},{"type":"input_file","file":{"filename":"attachment.txt","file_url":"https://example.test/attachment.txt"}},` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString([]byte("inline image bytes")) + `"}}]}]}`)
+	res, err := executeNonStream(rpcExecutorRequest{Payload: payload})
+	if err != nil {
+		t.Fatalf("print execution failed: %v", err)
+	}
+	if fetches != 1 || res.Headers.Get(promptStagedHeader) == "" || !strings.Contains(string(res.Payload), "read both attachments") {
+		t.Fatalf("fetches=%d headers=%v reply=%s", fetches, res.Headers, res.Payload)
+	}
+	request, err := os.ReadFile(filepath.Join(workdir, "seen-request"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(strings.TrimSpace(string(request))); !os.IsNotExist(err) {
+		t.Fatalf("staged request was not removed: %v", err)
+	}
+}
+
+// Media attachments are staged under the workdir and then read by agy itself, so
+// the prompt must permit reading exactly the attachment paths it names instead
+// of carrying the no-read bridge policy.
+func TestMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
+	workdir := t.TempDir()
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"transcribe this"},{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}]}]}`)
+	prompt, err := testChatPrompt(t, payload, "", workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, bridgeReadPolicyMedia) {
+		t.Fatal("media prompt does not use the attachment read policy")
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("media prompt still carries the no-read policy")
+	}
+	if !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatal("media prompt does not mention the staged attachment")
+	}
+}
+
+// Media turns inside a resumed conversation must keep attachment-scoped read
+// permission: agy already holds the previous turn's no-read instruction.
+func TestResumedMediaPromptUsesAttachmentReadPolicy(t *testing.T) {
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	media := `{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}`
+
+	single := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"transcribe"},` + media + `]}]}`)
+	prompt, err := testChatPrompt(t, single, "conv-123", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, bridgeReadPolicyMedia) {
+		t.Fatal("resumed single-message media prompt does not use the attachment read policy")
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("resumed single-message media prompt still carries the no-read policy")
+	}
+	if !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatal("resumed single-message media prompt does not mention the staged attachment")
+	}
+
+	multi := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"first"},{"role":"user","content":[{"type":"text","text":"transcribe"},` + media + `]}]}`)
+	prompt, err = testChatPrompt(t, multi, "conv-123", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, bridgeReadPolicyMedia) {
+		t.Fatal("resumed multi-message media prompt does not use the attachment read policy")
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("resumed multi-message media prompt still carries the no-read policy")
+	}
+
+	text := []byte(`{"model":"agy/default","messages":[{"role":"user","content":"hello"}]}`)
+	prompt, err = testChatPrompt(t, text, "conv-123", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(prompt, bridgeReadPolicy) {
+		t.Fatal("resumed text prompt should not carry a bridge read policy")
+	}
+}
+
+// Print-mode media refs must stay held until agy exits, while auxiliary prompt
+// builds (token counting) must not pin the staged files.
+func TestPrintMediaCompatibility(t *testing.T) {
+	const payload = `{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"keep history"},{"type":"video_url","video_url":{"url":"https://example.test/old.mp4?signature=private"}}]},{"role":"assistant","content":"previous answer"},{"role":"user","content":[{"type":"text","text":"keep this"},{"type":"input_file","file_id":"file-abc"},{"type":"input_video","input_video":{"url":"https://example.test/current.mp4"}},{"type":"video_url","video_url":{"url":"https://example.test/broken.mp4?signature=private"}},{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]}]}`
+	var fetched []string
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		fetched = append(fetched, r.URL.Path)
+		if r.URL.Path != "/current.mp4" {
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader("expired"))}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"video/mp4"}}, Body: io.NopCloser(strings.NewReader("test video"))}, nil
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	req, err := decodeChatRequest([]byte(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workdir := t.TempDir()
+	if _, err := buildChatPrompt(req, "", workdir); err != nil || len(fetched) != 0 {
+		t.Fatalf("preview: err=%v fetched=%v", err, fetched)
+	}
+	prompt, refs, err := buildChatPromptTracked(req, "", workdir)
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 2 || !strings.Contains(prompt, "[Earlier video attachment not reloaded]") || !strings.Contains(prompt, "keep history") || !strings.Contains(prompt, "keep this") || !strings.Contains(prompt, "[Attached audio]") || !strings.Contains(prompt, "[Attached video]") || strings.Count(prompt, "[Attachment unavailable]") != 1 || strings.Contains(prompt, "signature=") {
+		t.Fatalf("print: err=%v refs=%v prompt=%q", err, refs, prompt)
+	}
+	if len(fetched) != 2 || fetched[0] != "/current.mp4" || fetched[1] != "/broken.mp4" {
+		t.Fatalf("unexpected downloads: %v", fetched)
+	}
+	for _, path := range fetched {
+		if path == "/old.mp4" {
+			t.Fatal("historical media was downloaded again")
+		}
+	}
+	if ext := mediaExtension("application/octet-stream", "test.a\nb"); ext != ".bin" {
+		t.Fatalf("unsafe extension: %q", ext)
+	}
+}
+
+func TestPrintMediaRefsHeldUntilExecution(t *testing.T) {
+	workdir := t.TempDir()
+	audio := base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WAVEfmt "))
+	payload := []byte(`{"model":"agy/default","messages":[{"role":"user","content":[{"type":"text","text":"transcribe"},{"type":"input_audio","input_audio":{"data":"` + audio + `","format":"wav"}}]}]}`)
+	req, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prompt, refs, err := buildChatPromptTracked(req, "", workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "[Attached audio]") {
+		t.Fatal("tracked prompt does not mention the staged attachment")
+	}
+	if len(refs) != 1 {
+		t.Fatalf("staged refs = %d, want 1", len(refs))
+	}
+
+	mediaCacheMu.Lock()
+	held := activeMediaRef[refs[0]]
+	mediaCacheMu.Unlock()
+	if held != 1 {
+		t.Fatalf("held refs = %d, want 1", held)
+	}
+
+	releaseMediaRefs(refs)
+	mediaCacheMu.Lock()
+	held = activeMediaRef[refs[0]]
+	mediaCacheMu.Unlock()
+	if held != 0 {
+		t.Fatalf("held refs after release = %d, want 0", held)
+	}
+
+	if _, err := buildChatPrompt(req, "", workdir); err != nil {
+		t.Fatal(err)
+	}
+	mediaCacheMu.Lock()
+	held = activeMediaRef[refs[0]]
+	mediaCacheMu.Unlock()
+	if held != 0 {
+		t.Fatalf("auxiliary build left %d refs held, want 0", held)
+	}
+}
+
+// Streaming clients require choices[].delta.tool_calls[].index on every call,
+// including the first one at index 0 (issue #77).
+func TestToolCallsMarshalIndex(t *testing.T) {
+	tools := declaredTools([]byte(`{"tools":[{"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}}]}`))
+	invoke := func(cmd string) string {
+		return "<invoke name=\"bash\">\n<parameter name=\"command\">" + cmd + "</parameter>\n</invoke>\n"
+	}
+	calls, ok := parseToolCalls("<function_calls>\n"+invoke("ls")+invoke("pwd")+"</function_calls>", tools)
+	if !ok || len(calls) != 2 {
+		t.Fatalf("expected two calls, got ok=%v calls=%v", ok, calls)
+	}
+	raw, err := json.Marshal(map[string]any{"tool_calls": calls})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		ToolCalls []map[string]any `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for i, call := range decoded.ToolCalls {
+		if got, present := call["index"]; !present || got != float64(i) {
+			t.Fatalf("tool call %d: index = %v (present=%v), want %d in %s", i, got, present, i, raw)
+		}
+	}
+}
+
+func TestPrintMediaRefusesLocalImages(t *testing.T) {
+	for _, ref := range []string{t.TempDir(), "file://" + t.TempDir(), "relative.png"} {
+		payload := fmt.Sprintf(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":%q}},{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA=="}}]}]}`, ref)
+		prompt, err := testChatPrompt(t, []byte(payload), "", t.TempDir())
+		if err != nil || strings.Contains(prompt, ref) || !strings.Contains(prompt, "[Attachment unavailable]") || !strings.Contains(prompt, "[Attached audio]") {
+			t.Fatalf("local image reference was not safely skipped: err=%v prompt=%q", err, prompt)
+		}
+	}
+}
+
+func TestMediaKeepsHistoricalInlineImagesWithoutFetchingURLs(t *testing.T) {
+	const payload = `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"image_url","image_url":{"url":"https://example.test/expired.png?sig=private"}}]},{"role":"assistant","content":"a dot"},{"role":"user","content":"what color?"}]}`
+	prompt, err := testChatPrompt(t, []byte(payload), "", t.TempDir())
+	if err != nil || !strings.Contains(prompt, "[Attached image:") || !strings.Contains(prompt, "[Earlier image not reloaded]") || strings.Contains(prompt, "sig=private") {
+		t.Fatalf("image history was not preserved: err=%v prompt=%q", err, prompt)
+	}
+	req, err := decodeChatRequest([]byte(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("historical image should not be fetched: %s", r.URL.Path)
+		return nil, errors.New("expired image URL")
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	var attachments []acpPromptBlock
+	prompt, err = buildChatPromptWithAttachments(req, "", t.TempDir(), false, &attachments, nil)
+	if err != nil || len(attachments) != 1 || attachments[0]["type"] != "image" || !strings.Contains(prompt, "[Earlier image not reloaded]") {
+		t.Fatalf("ACP did not preserve image history: err=%v attachments=%v prompt=%q", err, attachments, prompt)
+	}
+}
+
+func TestPrintMediaSurvivesToolCallContinuation(t *testing.T) {
+	const payload = `{"messages":[{"role":"user","content":"earlier"},{"role":"assistant","tool_calls":[ ],"content":"answered"},{"role":"user","content":[{"type":"text","text":"SECOND REQUEST"},{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA=="}}]},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"result"}]}`
+	t.Run("stateless", func(t *testing.T) {
+		prompt, err := testChatPrompt(t, []byte(payload), "", t.TempDir())
+		for _, want := range []string{"SECOND REQUEST", "[Attached audio]", "tool_call_id=call_1", bridgeReadPolicyMedia} {
+			if err != nil || !strings.Contains(prompt, want) {
+				t.Fatalf("stateless prompt missing %q: err=%v prompt=%q", want, err, prompt)
+			}
+		}
+	})
+	t.Run("native resume", func(t *testing.T) {
+		prompt, err := testChatPrompt(t, []byte(payload), "resumed", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		const want = "--- message 1 role=tool tool_call_id=call_1 ---\nresult\n"
+		if prompt != want {
+			t.Fatalf("native resume should send only the new tool result; got %q, want %q", prompt, want)
+		}
+	})
+}
+func TestDecodeToolReplyRecoversMissingParameterClose(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
+	const start = `<function_calls><invoke name="edit"><parameter name="change">`
+	const end = `</invoke></function_calls>`
+	large := `{"text":"` + strings.Repeat("a", 12*1024) + `"}`
+	for _, tc := range []struct{ name, next, want string }{
+		{"before invoke close", "", `{"change":` + large + `}`},
+		{"before next parameter", `<parameter name="note">ok</parameter>`, `{"change":` + large + `,"note":"ok"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(start+large+"\n"+tc.next+end, tools)
+			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Arguments != tc.want {
+				t.Fatalf("expected one recovered call with unchanged arguments; ok=%v len=%d err=%v", ok, len(calls), err)
+			}
+		})
+	}
+}
+
+func TestDecodeToolReplyMixedParameterClosures(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
+	const call = `<invoke name="edit"><parameter name="change">`
+	response := `<function_calls>
+` + call + `{"order":1}</invoke>
+` + call + `{"order":2}</parameter><parameter name="note">  keep spaces  </parameter></invoke>
+` + call + `{"order":3}<parameter name="note">ok</parameter></invoke>
+` + call + `{"order":4}</invoke>
+` + call + `{"order":5}</invoke>
+</function_calls>`
+	want := []string{
+		`{"change":{"order":1}}`,
+		`{"change":{"order":2},"note":"  keep spaces  "}`,
+		`{"change":{"order":3},"note":"ok"}`,
+		`{"change":{"order":4}}`,
+		`{"change":{"order":5}}`,
+	}
+	calls, ok, err := decodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != len(want) {
+		t.Fatalf("expected %d calls; ok=%v len=%d err=%v", len(want), ok, len(calls), err)
+	}
+	for i, call := range calls {
+		if call.Index != i || call.Function.Name != "edit" || call.Function.Arguments != want[i] {
+			t.Fatalf("call %d: index=%d name=%q args=%s; want edit %s", i, call.Index, call.Function.Name, call.Function.Arguments, want[i])
+		}
+	}
+}
+
+func TestDecodeToolReplyRejectsUnsafeParameterRecovery(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"properties":{"change":{"type":"object"},"note":{"type":"string"}}}}}`)}
+	const start = `<function_calls><invoke name="edit">`
+	const end = `</invoke></function_calls>`
+	for _, tc := range []struct{ name, params, reason string }{
+		{"truncated large object", `<parameter name="change">{"text":"private` + strings.Repeat("a", 12*1024), "invalid_unclosed_parameter_value"},
+		{"wrong container kind", `<parameter name="change">[]`, "invalid_unclosed_parameter_value"},
+		{"raw text", `<parameter name="note">private`, "invalid_unclosed_parameter_value"},
+		{"duplicate after missing close", `<parameter name="change">{}<parameter name="change">{}</parameter>`, "duplicate_parameter"},
+		{"undeclared after missing close", `<parameter name="change">{}<parameter name="extra">private</parameter>`, "undeclared_parameter"},
+		{"invalid second invoke", `<parameter name="change">{}</invoke><invoke name="edit"><parameter name="change">{`, "invalid_unclosed_parameter_value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := start + tc.params + end
+			if _, reason := parseToolCallsWithReason(response, tools, toolNamesFromSpecs(tools)); reason != tc.reason {
+				t.Fatalf("reason=%q, want %q", reason, tc.reason)
+			}
+			calls, ok, err := decodeToolReply(response, tools)
+			if len(calls) != 0 || ok || err == nil || asPluginError(err).Code != "invalid_tool_call" || strings.Contains(err.Error(), "private") {
+				t.Fatalf("expected sanitized rejection of the entire block; ok=%v len=%d err=%v", ok, len(calls), err)
+			}
+		})
+	}
+}
+
+func TestDecodeToolReplyShorthandParameterTags(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"vps_read","parameters":{"properties":{"cwd":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}}}}}`)}
+	response := `<function_calls>
+<invoke name="vps_read">
+<parameter name="cwd">/home/pi/repo</parameter>
+<parameter name="path">worker/src/a.ts</parameter>
+<parameter name="offset">501</parameter>
+<limit">400</parameter>
+</invoke>
+<invoke name="vps_read">
+<cwd>/home/pi/repo</parameter>
+<path>worker/src/b.ts</path>
+<offset>70</offset>
+<limit">200</limit>
+</invoke>
+</function_calls>`
+
+	calls, ok, err := decodeToolReply(response, tools)
+	if err != nil || !ok || len(calls) != 2 {
+		t.Fatalf("expected 2 calls; ok=%v len=%d err=%v", ok, len(calls), err)
+	}
+	want := []string{
+		`{"cwd":"/home/pi/repo","limit":400,"offset":501,"path":"worker/src/a.ts"}`,
+		`{"cwd":"/home/pi/repo","limit":200,"offset":70,"path":"worker/src/b.ts"}`,
+	}
+	for i, w := range want {
+		if calls[i].Function.Name != "vps_read" || calls[i].Function.Arguments != w {
+			t.Fatalf("call %d: name=%q args=%s; want vps_read %s", i, calls[i].Function.Name, calls[i].Function.Arguments, w)
+		}
+	}
+}
+
+func TestDecodeToolReplyRejectsUnsafeShorthandParameterTags(t *testing.T) {
+	tools := []json.RawMessage{json.RawMessage(`{"type":"function","function":{"name":"vps_read","parameters":{"properties":{"cwd":{"type":"string"},"limit":{"type":"integer"}}}}}`)}
+	start := `<function_calls><invoke name="vps_read">`
+	end := `</invoke></function_calls>`
+	for _, tc := range []struct{ name, params, reason string }{
+		{"undeclared shorthand", `<parameter_seconds></parameter_seconds>`, "invalid_parameter_tag"},
+		{"unnamed parameter", `<parameter>/home/pi</parameter>`, "invalid_parameter_tag"},
+		{"duplicate via shorthand", `<parameter name="limit">10</parameter><limit>20</limit>`, "duplicate_parameter"},
+		{"unclosed shorthand", `<limit>400`, "missing_parameter_close"},
+		{"wrong type shorthand", `<limit>not_a_number</limit>`, "invalid_parameter_value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := start + tc.params + end
+			if _, reason := parseToolCallsWithReason(response, tools, toolNamesFromSpecs(tools)); reason != tc.reason {
+				t.Fatalf("reason=%q, want %q", reason, tc.reason)
+			}
+			calls, ok, err := decodeToolReply(response, tools)
+			if len(calls) != 0 || ok || err == nil || asPluginError(err).Code != "invalid_tool_call" {
+				t.Fatalf("expected invalid_tool_call rejection; ok=%v len=%d err=%v", ok, len(calls), err)
+			}
+		})
+	}
+}
+
+func TestDecodeToolReplyDetailAndRepairHint(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"vps_edit","parameters":{"type":"object","properties":{"edits":{"type":"array"}}}}}`),
+	}
+	bad := "<function_calls><invoke name=\"vps_edit\"><parameter name=\"edits\">[{\"search\":\"line1\nline2\"}]</parameter></invoke></function_calls>"
+	var rej toolCallRejection
+	_, ok, err := decodeToolReplyDetail(bad, tools, &rej)
+	if ok || err == nil {
+		t.Fatalf("expected rejection, got ok=%v err=%v", ok, err)
+	}
+	if rej.Reason != "invalid_parameter_value" || rej.Tool != "vps_edit" || rej.Param != "edits" || rej.Expected != "JSON array" {
+		t.Fatalf("unexpected rejection detail: %+v", rej)
+	}
+	hint := formatToolRepairHint(rej, tools)
+	if !strings.Contains(hint, `"edits"`) || !strings.Contains(hint, "JSON array") || !strings.Contains(hint, "flat string parameters") || !strings.Contains(hint, `Declared schema for "edits": {"type":"array"}`) {
+		t.Fatalf("unexpected repair hint: %s", hint)
+	}
+
+	askTools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"ask_user_question","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}}},"required":["questions"]}}}`),
+		json.RawMessage(`{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}`),
+	}
+	var undeclaredRej toolCallRejection
+	badUndeclared := `<function_calls><invoke name="ask_user_question"><parameter name="question">Proceed?</parameter></invoke></function_calls>`
+	if _, ok, err := decodeToolReplyDetail(badUndeclared, askTools, &undeclaredRej); ok || err == nil {
+		t.Fatalf("expected undeclared_parameter rejection, got ok=%v err=%v", ok, err)
+	}
+	if undeclaredRej.Reason != "undeclared_parameter" || undeclaredRej.Tool != "ask_user_question" || undeclaredRej.Param != "question" {
+		t.Fatalf("unexpected undeclared rejection: %+v", undeclaredRej)
+	}
+	undeclaredHint := formatToolRepairHint(undeclaredRej, askTools)
+	if !strings.Contains(undeclaredHint, `Declared parameters for "ask_user_question": questions.`) || !strings.Contains(undeclaredHint, `"required":["questions"]`) {
+		t.Fatalf("expected declared params and schema in hint, got: %s", undeclaredHint)
+	}
+
+	noParamHint := formatToolRepairHint(toolCallRejection{Reason: "undeclared_parameter", Tool: "ping", Param: "foo"}, askTools)
+	if !strings.Contains(noParamHint, `declares no parameters`) {
+		t.Fatalf("expected no-parameter hint, got: %s", noParamHint)
+	}
+
+	var unknownRej toolCallRejection
+	badUnknown := `<function_calls><invoke name="ask_question"><parameter name="question">hi</parameter></invoke></function_calls>`
+	if _, ok, err := decodeToolReplyDetail(badUnknown, askTools, &unknownRej); ok || err == nil {
+		t.Fatalf("expected unknown_tool rejection, got ok=%v err=%v", ok, err)
+	}
+	if unknownRej.Reason != "unknown_tool" || unknownRej.Tool != "ask_question" {
+		t.Fatalf("unexpected unknown_tool rejection: %+v", unknownRej)
+	}
+	unknownHint := formatToolRepairHint(unknownRej, askTools)
+	if !strings.Contains(unknownHint, `"ask_question"`) || !strings.Contains(unknownHint, "ask_user_question, ping") {
+		t.Fatalf("unexpected unknown_tool hint: %s", unknownHint)
+	}
+
+	var dupRej toolCallRejection
+	badDup := `<function_calls><invoke name="ask_user_question"><parameter name="questions">[]</parameter><parameter name="questions">[]</parameter></invoke></function_calls>`
+	if _, ok, err := decodeToolReplyDetail(badDup, askTools, &dupRej); ok || err == nil {
+		t.Fatalf("expected duplicate_parameter rejection, got ok=%v err=%v", ok, err)
+	}
+	if dupRej.Reason != "duplicate_parameter" || dupRej.Tool != "ask_user_question" || dupRej.Param != "questions" {
+		t.Fatalf("unexpected duplicate_parameter rejection: %+v", dupRej)
+	}
+	dupHint := formatToolRepairHint(dupRej, askTools)
+	if !strings.Contains(dupHint, "more than once") || !strings.Contains(dupHint, `"questions"`) {
+		t.Fatalf("unexpected duplicate_parameter hint: %s", dupHint)
+	}
+
+	var badTagRej toolCallRejection
+	badTag := `<function_calls><invoke name="ask_user_question"><bogus>1</bogus></invoke></function_calls>`
+	if _, ok, err := decodeToolReplyDetail(badTag, askTools, &badTagRej); ok || err == nil {
+		t.Fatalf("expected invalid_parameter_tag rejection, got ok=%v err=%v", ok, err)
+	}
+	if badTagRej.Reason != "invalid_parameter_tag" || badTagRej.Tool != "ask_user_question" {
+		t.Fatalf("unexpected invalid_parameter_tag rejection: %+v", badTagRej)
+	}
+	badTagHint := formatToolRepairHint(badTagRej, askTools)
+	if !strings.Contains(badTagHint, `Declared parameters for "ask_user_question": questions.`) {
+		t.Fatalf("expected declared parameters in invalid_parameter_tag hint, got: %s", badTagHint)
+	}
+
+	bigDesc := strings.Repeat("x", maxToolSchemaHintBytes+100)
+	bigParamDesc := strings.Repeat("y", maxParamSchemaHintBytes+100)
+	bigTools := []json.RawMessage{
+		json.RawMessage(fmt.Sprintf(`{"type":"function","function":{"name":"big_tool","parameters":{"type":"object","description":%q,"properties":{"a":{"type":"array","description":%q},"b":{"type":"array"}}}}}`, bigDesc, bigParamDesc)),
+	}
+	bigUndeclaredHint := formatToolRepairHint(toolCallRejection{Reason: "undeclared_parameter", Tool: "big_tool", Param: "c"}, bigTools)
+	if !strings.Contains(bigUndeclaredHint, `Declared parameters for "big_tool": a, b.`) || strings.Contains(bigUndeclaredHint, "Tool parameter schema:") {
+		t.Fatalf("expected oversized tool schema to be omitted while keeping names, got: %s", bigUndeclaredHint)
+	}
+	bigParamHint := formatToolRepairHint(toolCallRejection{Reason: "invalid_parameter_value", Tool: "big_tool", Param: "a", Expected: "JSON array"}, bigTools)
+	if strings.Contains(bigParamHint, `Declared schema for "a"`) {
+		t.Fatalf("expected oversized param schema to be omitted, got: %s", bigParamHint)
+	}
+	smallParamHint := formatToolRepairHint(toolCallRejection{Reason: "invalid_parameter_value", Tool: "big_tool", Param: "b", Expected: "JSON array"}, bigTools)
+	if !strings.Contains(smallParamHint, `Declared schema for "b": {"type":"array"}`) {
+		t.Fatalf("expected small param schema to be included, got: %s", smallParamHint)
+	}
+}
+
+func TestToolCallTrailingDivider(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"change":{"type":"object"}}}}}`),
+	}
+	valid := `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`
+	for _, tc := range []struct {
+		name   string
+		suffix string
+	}{
+		{name: "dashes", suffix: "\n---\n"},
+		{name: "asterisks", suffix: "\n***\n"},
+		{name: "underscores", suffix: "\n___\n"},
+		{name: "equals", suffix: "\n===\n"},
+		{name: "crlf", suffix: "\r\n---\r\n"},
+		{name: "multiple dividers", suffix: "\n---\n\n***\n___\n==="},
+		{name: "spaced divider", suffix: "\n  ----  \n"},
+		{name: "same line divider", suffix: "---"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(valid+tc.suffix, tools)
+			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Name != "edit" {
+				t.Fatalf("expected valid call, got calls=%d ok=%v err=%v", len(calls), ok, err)
+			}
+		})
+	}
+
+	fencedValid := "```tool_calls\n<invoke name=\"edit\"><parameter name=\"change\">{\"text\":\"ok\"}</parameter></invoke>\n```"
+	if calls, ok, err := decodeToolReply(fencedValid+"\n---\n", tools); err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("expected valid fenced call with divider, got calls=%d ok=%v err=%v", len(calls), ok, err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{name: "malformed invoke with divider", reply: `<function_calls><invoke name="edit"><parameter name="change">{bad}</parameter></invoke></function_calls>` + "\n---"},
+		{name: "closed wrapper inside unclosed param with divider", reply: `<function_calls><invoke name="edit"><parameter name="change">{"text":"</function_calls>` + "\n---"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rej toolCallRejection
+			calls, ok, err := decodeToolReplyDetail(tc.reply, tools, &rej)
+			if ok || len(calls) != 0 || err == nil || asPluginError(err).Code != "invalid_tool_call" {
+				t.Fatalf("expected invalid_tool_call rejection, got calls=%d ok=%v rej=%+v err=%v", len(calls), ok, rej, err)
+			}
+			if tc.name == "malformed invoke with divider" && rej.Reason != "invalid_parameter_value" {
+				t.Fatalf("expected invalid_parameter_value, got %+v", rej)
+			}
+			if tc.name == "closed wrapper inside unclosed param with divider" && rej.Reason == "unclosed_wrapper" {
+				t.Fatalf("expected invoke/parameter parse failure instead of unclosed_wrapper, got %+v", rej)
+			}
+		})
+	}
+
+	for _, reply := range []string{
+		valid + "\n---\nSome note",
+		valid + "\nSome note",
+		valid + "\n-*-\nNote",
+		valid + "\n--- note",
+		valid + "\n--",
+	} {
+		if calls, ok, err := decodeToolReply(reply, tools); !ok || len(calls) != 1 || err != nil {
+			t.Fatalf("expected valid call for %q, got calls=%d ok=%v err=%v", reply, len(calls), ok, err)
+		}
+	}
+}
+
+func TestToolCallTrailingWaitBanner(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}}}}}`),
+	}
+	valid := `<function_calls>
+<invoke name="bash">
+<parameter name="command">echo ok</parameter>
+<parameter name="timeout">45</parameter>
+</invoke>
+</function_calls>`
+
+	for _, tc := range []struct {
+		name   string
+		suffix string
+	}{
+		{name: "turn ended waiting", suffix: "\n--- Turn ended waiting for client tool result ---\n"},
+		{name: "waiting with boilerplate notes", suffix: "\n--- Waiting for client tool result ---\nThe client application will execute the tool call(s) and return the result in the next turn.\nStopping here.\n"},
+		{name: "waiting for tool result", suffix: "\n--- Waiting for tool result ---"},
+		{name: "waiting for tool execution crlf", suffix: "\r\n--- Waiting for client tool execution ---\r\nStopping here.\r\n"},
+		{name: "end of turn banner", suffix: "\n--- End of turn ---\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(valid+tc.suffix, tools)
+			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Name != "bash" {
+				t.Fatalf("expected valid call, got calls=%d ok=%v err=%v", len(calls), ok, err)
+			}
+		})
+	}
+
+	fenced := "```tool_calls\n" + `<invoke name="bash"><parameter name="command">echo ok</parameter></invoke>` + "\n```"
+	if calls, ok, err := decodeToolReply(fenced+"\n--- Turn ended waiting for client tool result ---\n", tools); err != nil || !ok || len(calls) != 1 {
+		t.Fatalf("expected valid fenced call with wait banner, got calls=%d ok=%v err=%v", len(calls), ok, err)
+	}
+
+	for _, reply := range []string{
+		valid + "\nStopping here.",
+		valid + "\nThe client application will execute the tool call(s) and return the result in the next turn.",
+		valid + "\n--- Waiting for client tool result ---\nHere is a regular explanation to the user.",
+	} {
+		if calls, ok, err := decodeToolReply(reply, tools); !ok || len(calls) != 1 || err != nil {
+			t.Fatalf("expected valid call for %q, got calls=%d ok=%v err=%v", reply, len(calls), ok, err)
+		}
+	}
+}
+
+func TestToolCallStripsTrailingText(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"change":{"type":"object"}}}}}`),
+	}
+	valid := `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`
+	fenced := "```tool_calls\n<invoke name=\"edit\"><parameter name=\"change\">{\"text\":\"ok\"}</parameter></invoke>\n```"
+	fencedCRLF := "```tool_calls\r\n<invoke name=\"edit\"><parameter name=\"change\">{\"text\":\"ok\"}</parameter></invoke>\r\n```"
+
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{name: "chinese trailing text", reply: valid + "\n连同前面建立的 Design System，現在準備繪製 Detail Views。"},
+		{name: "same line trailing text", reply: valid + " Example text"},
+		{name: "multi-line trailing notes", reply: valid + "\n\nNext steps:\n- Check layout\n- Verify colors\n"},
+		{name: "trailing note with closing tag mention", reply: valid + "\nNote: always end with </function_calls>."},
+		{name: "fenced tool_calls with trailing prose", reply: fenced + "\nRunning the edit now.\nPlease wait."},
+		{name: "fenced tool_calls crlf with trailing prose", reply: fencedCRLF + "\r\n连同前面建立的 Design System，現在準備繪製 Detail Views。"},
+		{name: "fenced tool_calls with trailing code block", reply: fenced + "\nNext snippet:\n```json\n{\"ok\":true}\n```"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(tc.reply, tools)
+			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Name != "edit" || calls[0].Function.Arguments != `{"change":{"text":"ok"}}` {
+				t.Fatalf("expected stripped valid call, got calls=%+v ok=%v err=%v", calls, ok, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{name: "malformed xml call with trailing prose", reply: malformedEditCall + "\n连同前面建立的 Design System，現在準備繪製 Detail Views。"},
+		{name: "malformed fenced call with trailing prose", reply: "```tool_calls\n<invoke name=\"edit\"><parameter name=\"change\">{bad}</parameter></invoke>\n```\nHere is what I tried to edit."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(tc.reply, tools)
+			if ok || len(calls) != 0 || err == nil || asPluginError(err).Code != "invalid_tool_call" {
+				t.Fatalf("expected invalid_tool_call rejection, got calls=%d ok=%v err=%v", len(calls), ok, err)
+			}
+		})
+	}
+
+	for _, prose := range []string{
+		"Here is the call:\n" + valid + "\nSome note.",
+		"<function_calls>\nExample markup\n</function_calls>\nTrailing note.",
+		"```tool_calls\n{\"name\":\"edit\",\"arguments\":{}}\n```\nTrailing note.",
+	} {
+		if calls, ok, err := decodeToolReply(prose, tools); ok || len(calls) != 0 || err != nil {
+			t.Fatalf("expected plain text for %q, got calls=%d ok=%v err=%v", prose, len(calls), ok, err)
+		}
+	}
+}
+
+func TestToolCallTrailingEdgeCasesAndLinearScaling(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"change":{"type":"object"}}}}}`),
+	}
+	valid := `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`
+
+	t.Run("large call with 2500 trailing close tags finishes under 1s", func(t *testing.T) {
+		payload := strings.Repeat("a", 500*1024)
+		largeCall := `<function_calls><invoke name="edit"><parameter name="change">{"text":"` + payload + `"}</parameter></invoke></function_calls>`
+		trailing := strings.Repeat("</function_calls>\n", 2500)
+		start := time.Now()
+		calls, ok, err := decodeToolReply(largeCall+trailing, tools)
+		elapsed := time.Since(start)
+		if err != nil || !ok || len(calls) != 1 || calls[0].Function.Name != "edit" {
+			t.Fatalf("expected 1 valid call, got calls=%d ok=%v err=%v", len(calls), ok, err)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("expected linear-time parse under 1s, took %v", elapsed)
+		}
+	})
+
+	t.Run("valid call with trailing prose containing closing tag", func(t *testing.T) {
+		reply := valid + "\nExplanation mentions </function_calls> before finishing."
+		calls, ok, err := decodeToolReply(reply, tools)
+		if err != nil || !ok || len(calls) != 1 || calls[0].Function.Arguments != `{"change":{"text":"ok"}}` {
+			t.Fatalf("expected valid call with trailing close tag stripped, got calls=%+v ok=%v err=%v", calls, ok, err)
+		}
+	})
+
+	t.Run("valid call followed by trailing prose then simulated turn header", func(t *testing.T) {
+		// Intended result: simulatedToolTurn inspects only the start of the suffix
+		// (ignoring leading dividers/wait banners), so ordinary trailing prose before
+		// a simulated turn header is stripped and the leading valid call is returned.
+		reply := valid + "\nHere is an example of the next turn:\n--- message role=tool tool_call_id=abc ---\nDone"
+		calls, ok, err := decodeToolReply(reply, tools)
+		if err != nil || !ok || len(calls) != 1 || calls[0].Function.Arguments != `{"change":{"text":"ok"}}` {
+			t.Fatalf("expected leading call to succeed when prose precedes simulated header, got calls=%+v ok=%v err=%v", calls, ok, err)
+		}
+	})
+
+	t.Run("two function_calls wrappers back to back", func(t *testing.T) {
+		// Intended result: forward scanning stops at the closing tag right after
+		// the first wrapper's last valid invoke and strips the second wrapper as
+		// non-simulated trailing text, returning only the first wrapper's call.
+		second := `<function_calls><invoke name="edit"><parameter name="change">{"text":"second"}</parameter></invoke></function_calls>`
+		for _, reply := range []string{valid + second, valid + "\n" + second} {
+			calls, ok, err := decodeToolReply(reply, tools)
+			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Arguments != `{"change":{"text":"ok"}}` {
+				t.Fatalf("expected only first wrapper call for %q, got calls=%+v ok=%v err=%v", reply, calls, ok, err)
+			}
+		}
+	})
 }

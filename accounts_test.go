@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func signInAccount(t *testing.T, home, email string) {
@@ -121,13 +122,49 @@ func TestExecutorRequestDecodesAuthMetadata(t *testing.T) {
 	}
 }
 
+func TestAgyAccountTokenSelection(t *testing.T) {
+	home := t.TempDir()
+	dir := agyStateDir(home)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("antigravity-oauth-token-unified-session", `{"id_token_email":"session@example.com"}`)
+	write("antigravity-oauth-token-unified", "")
+	if accountSignedIn(home) {
+		t.Fatal("empty token and session sidecar must not count as a saved login")
+	}
+	signInAccount(t, home, "legacy@example.com")
+	if got := emailFromHome(home); !accountSignedIn(home) || got != "legacy@example.com" {
+		t.Fatalf("empty unified token should fall back to legacy; email = %q", got)
+	}
+	write("antigravity-oauth-token-unified", `{"id_token_email":"current@example.com"}`)
+	if got := emailFromHome(home); !accountSignedIn(home) || got != "current@example.com" {
+		t.Fatalf("expected unified account email, got %q", got)
+	}
+	write("antigravity-oauth-token-unified", `{}`)
+	write("settings.json", `{"email":"settings@example.com"}`)
+	if got := emailFromHome(home); got != "settings@example.com" {
+		t.Fatalf("expected settings fallback, not a stale legacy email; got %q", got)
+	}
+}
+
 func TestEnsureAuthFileSyncsAccountsDir(t *testing.T) {
 	t.Setenv("HOME", t.TempDir()) // default home is not signed in
 	t.Setenv("USERPROFILE", os.Getenv("HOME"))
 	authDir := t.TempDir()
 	accountsDir := t.TempDir()
 	signInAccount(t, filepath.Join(accountsDir, "work"), "work@example.com")
-	signInAccount(t, filepath.Join(accountsDir, "personal"), "me@example.com")
+	personalHome := filepath.Join(accountsDir, "account-manual.test")
+	signInAccount(t, personalHome, "me@example.com")
+	if err := os.Rename(filepath.Join(agyStateDir(personalHome), "antigravity-oauth-token"), filepath.Join(agyStateDir(personalHome), "antigravity-oauth-token-unified")); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.MkdirAll(filepath.Join(accountsDir, "not-signed-in"), 0o755)
 
 	cfg := defaultConfig()
@@ -142,6 +179,11 @@ func TestEnsureAuthFileSyncsAccountsDir(t *testing.T) {
 	work := files["antigravity-work@example.com.json"]
 	if work == nil || work["type"] != "agy" || work["home"] != filepath.Join(accountsDir, "work") {
 		t.Fatalf("work auth file = %#v", work)
+	}
+
+	personal := files["antigravity-me@example.com.json"]
+	if personal == nil || personal["email"] != "me@example.com" || personal["label"] != "me@example.com" || personal["home"] != personalHome {
+		t.Fatalf("unified auth file should use the signed-in email: %#v", personal)
 	}
 
 	// A second sync must not duplicate accounts that already have an auth file.
@@ -257,4 +299,58 @@ func TestQuotaFetchUsesAccountHome(t *testing.T) {
 	if got != home {
 		t.Fatalf("quota fetch used home %q, want %q", got, home)
 	}
+}
+
+func TestQuotaFetchDoesNotHideVerificationBehindCachedQuota(t *testing.T) {
+	home := t.TempDir()
+	prev := fetchLimitsFunc
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) { return fixtureLimits(t), nil }
+	invalidateLimits()
+	t.Cleanup(func() {
+		fetchLimitsFunc = prev
+		invalidateLimits()
+	})
+
+	req, _ := json.Marshal(quotaFetchRequest{Metadata: map[string]any{"type": "agy", "home": home}})
+	if result, err := handleMethod(methodQuotaFetch, req); err != nil || result == nil {
+		t.Fatalf("healthy quota fetch = %v, %v", result, err)
+	}
+
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		return agyLimits{}, pError("agy_upstream_error", "upstream unavailable", 502)
+	}
+	markAccountLimitsStale(pluginConfig{AccountHome: home})
+	if result, err := handleMethod(methodQuotaFetch, req); err != nil || result == nil {
+		t.Fatalf("quota fetch with ordinary failure should still use cached data: %s, %v", result, err)
+	}
+
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		return agyLimits{}, agyQuotaVerificationError("Verify your account to continue")
+	}
+	markAccountLimitsStale(pluginConfig{AccountHome: home})
+	if result, err := handleMethod(methodQuotaFetch, req); result != nil || !isAgyQuotaVerificationError(err) {
+		t.Fatalf("quota fetch with verification challenge = %s, %v", result, err)
+	}
+}
+
+func TestApplyAccountLimitsMapsCachedVerificationChallenge(t *testing.T) {
+	acc := accountReport{Groups: []agyLimitGroup{{Name: "stale"}}}
+	err := pError(agyQuotaVerificationCode, "Verify at https://accounts.google.com/v3/signin/continue?x=1", 403)
+	applyAccountLimits(&acc, &agyLimits{Groups: []agyLimitGroup{{Name: "stale"}}}, time.Now(), err)
+	if acc.Code != agyQuotaVerificationCode || acc.Error != "Verify your account to continue." || len(acc.Groups) != 0 || acc.FetchedAt != "" {
+		t.Fatalf("cached verification error not mapped: %+v", acc)
+	}
+	if !strings.HasPrefix(acc.VerificationURL, "https://accounts.google.com/v3/signin/continue") {
+		t.Fatalf("verification url missing: %+v", acc)
+	}
+}
+
+func envValue(env []string, key string) string {
+	value := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, key+"="); ok {
+			value = v
+		}
+	}
+	return value
 }

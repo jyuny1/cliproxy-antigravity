@@ -4,13 +4,143 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-19
+
+### Added
+
+- Opt-in OpenAI-compatible image generation and editing (`/v1/images/generations`, `/v1/images/edits`) via the `nano-banana` model (`image_generation_enabled: true`, default `false`; requires `mode: acp`), backed by `agy`'s built-in `image-generator` subagent, with `image_coordinator_model`, `image_max_concurrency` (default `2`, range `1`–`16`), `max_prompt_bytes` enforcement, PNG/JPEG transcoding, and per-image/per-request output bounds (#105, by @iiimabbie).
+- Automatically continue eligible empty or thinking-only ACP replies in the same session without replaying the transcript. `empty_response_repair_attempts` defaults to `1`; set it to `0` to disable continuation (#104, by @chuducandev).
+
 ### Fixed
 
-- Client tool calls whose arguments held a backslash, such as the regex `\s`, came back as plain text because the model had to hand-escape them as JSON. The model now writes calls in Anthropic's text format, `<function_calls>` holding `<invoke>`/`<parameter>` blocks with verbatim values, and the plugin builds the JSON from the tool schema.
+- In `mode: acp`, classify standalone AGY executor stream idle timeout warnings as retryable HTTP 504 errors instead of assistant content, even when split across streaming chunks (#104, by @chuducandev).
+
+## [0.16.0] - 2026-12-19
+
+### Added
+
+- `deny_native_tools` (opt-in, print-routed runs): passes agy a per-run `permissions.deny` list for its shell, file-write, MCP and URL-fetch tools, so an accidental native tool call returns a tool error the model can recover from instead of cancelling the turn (#106).
+- Opt-in ACP turn deadlines, all default off (`0s`): `acp_first_response_timeout`, `acp_small_prompt_timeout`, `acp_inactivity_timeout`, and `acp_stream_grace_period`. Native tool progress and non-blank text/thought re-arm the timers, startup keepalives are held only when a first-response deadline is set, and a stalled resident worker is retired into a draining set instead of being reused (#100, by @ivanarifin).
+- Opt-in replay/compaction helpers, all default off: `acp_hybrid_staging` (stage only the suffix of oversized text replays, cut at renderer-recorded message boundaries), `acp_reference_repeated_results` (reference byte-identical tool outputs of 4 KiB or more instead of replaying them), and `acp_repair_jsx_spaces` (repair unescaped `{" "}` in declared object/array params, revalidated before acceptance) (#100, by @ivanarifin).
+- `acp_cache_metrics_file` (default empty): opt-in, content-free session/cache metrics written to a local file with symlink and shared-file refusal on Unix (#100, by @ivanarifin).
+
+### Fixed
+
+- An empty print-mode turn now names the native tool agy soft-denied (from `denied_actions`) instead of blaming the staged prompt read when the prompt was staged. It suggests `deny_native_tools` only for tools that option covers (#106).
+- A reply that finishes a client tool-call block and then keeps going, writing the client's side of the conversation (a fake tool-result header or an echoed tool reminder), is now rejected as a whole. ACP asks the model for a clean replacement through the bounded repair loop; otherwise the request fails with `invalid_tool_call`. Ordinary prose and examples after a block are still treated as text (#101, by @ivanarifin).
+- ACP session reuse is now insensitive to tool declaration order: canonical tool specs are sorted before fingerprinting while preserving the tool multiset, so reordered declarations reuse the session and a different tool set still gets a different key (#100, by @ivanarifin).
+- Native print-mode token totals now include cache reads on the print parse paths (ACP totals unchanged, no double-count), so reported totals rise where cache reads occur (#100, by @ivanarifin).
+- With `auto_disable_tos` enabled, the structured reasons `TOS_VIOLATION_CONTACT_SUPPORT` and `WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT` now disable the matching auth like `TOS_VIOLATION`. A ToS banner without a structured reason still never disables an account; it returns a manual-review error and logs the account home. With the option off, behaviour is unchanged (#97).
+
+## [0.15.0] - 2026-12-15
+
+### Added
+
+- `tool_call_repair_attempts` (default `2`, `0` disables, maximum `5`): in ACP mode, when a client tool call fails to parse, AGY is asked to correct it in the same session before `invalid_tool_call` is returned. The correction prompt includes the parser's reason but not the rejected arguments, and only a tool call that parses can replace the failed reply. Correction turns share the original timeout and can add latency and token usage. The worker stays reserved until repair finishes. Print mode is unchanged (#88, by @chuducandev).
+- With `limits_tracking` and `enforce_limits` enabled, a cold or invalidated usage cache now waits up to 750 ms for the shared usage probe before generating. A model is rejected only when it belongs to exactly one quota group whose enabled bucket has zero remaining and a future reset. A slow probe keeps running in the background, and the request is checked against whatever is cached, so it proceeds when no exhaustion is confirmed. A snapshot that has only aged past `limits_refresh_interval` is used while it refreshes in the background. A rate limit now marks only the affected account for refresh (#93, by @ivanarifin).
+
+### Fixed
+
+- ACP prompts that carry staged audio or document attachments now let the model read those files, on both new and reused sessions, and no others. Text-only turns on a new session keep the no-file-access instruction. A reused session keeps the earlier attachment instruction in its history, so later turns may still read those staged files. These instructions are not a filesystem sandbox (#95, by @XuanShine).
+- A standalone `⚠ NOT_FOUND (code 404): Requested entity was not found.` reply from AGY is now a retryable `agy_upstream_not_found` error (HTTP 502), not assistant text. Other 404 messages, and replies that continue past the banner, still stream as ordinary text (#92, by @chuducandev).
+- When a client disconnects, the plugin keeps the ACP prompt registered and waits up to 3 s for AGY to confirm `session/cancel`. A session that was confirmed cancelled is kept only for an exact retry of the same transcript. This requires that the session has earlier assistant history, produced no answer text and has no staged prompt. Edited requests start fresh. The new turn must match exactly, including whitespace, while earlier messages are compared ignoring whitespace so that echoed replies still match. The minimum `stream_keepalive_interval` is now `2s`; the default stays `15s` (#89, by @chuducandev).
+
+## [0.14.0] - 2026-12-13
+
+### Added
+
+- `acp_defer_stream_start` (default `false`): in ACP streams, keepalives and initial reasoning are held until the first answer text or a validated tool call, so CLIProxyAPI can still retry an eligible capacity, quota or malformed tool call error on another account before any payload is sent. Once buffered reasoning passes 64 KiB, normal streaming resumes. A silent first turn can run into client or proxy idle timeouts, so allow enough idle time (#87, by @ivanarifin).
+
+## [0.13.0] - 2026-12-12
+
+### Added
+
+- OpenAI and Anthropic web search tools enable agy's `search_web` unless disabled by `tool_choice`. Unsupported domain and usage limits return HTTP 400 (#83, by @maxdewald).
+- Print mode now forwards `input_audio`, `video_url`/`input_video` and `file`/`input_file` blocks: agy attaches them natively, and staged files stay held until agy exits. Only media from the current turn is staged, so old attachments are not downloaded again on later turns. An attachment that fails to stage becomes `[Attachment unavailable]` and does not fail the request. Image refs in print mode must be `data:image/` or `https://`. In `mode: acp`, video goes to print mode, while audio and documents stay on ACP as resource links. A full ACP replay re-attaches earlier inline (base64 or data URL) attachments. Earlier remote attachments are replaced by a "not reloaded" marker (#58, by @ivanarifin).
+
+### Fixed
+
+- Accounts signed in with `agy` 1.5.30 or later are recognized: the plugin reads the unified OAuth state file when present and falls back to the legacy one, labeling the account with its email (#85, by @ivanarifin).
+- A client tool call whose complete JSON object or array argument is missing its parameter end tag is recovered when the value matches the declared schema shape. Free text, truncated or mismatched JSON still fail closed with `invalid_tool_call` (#84, by @XuanShine).
+- With `auto_disable_tos` enabled, a structured ToS rejection can fail over within the same request after the plugin confirms no matching auth is still enabled. Streaming can fail over only before the first chunk, including keepalives. Invalid-license errors never disable auth, even with `auto_disable_invalid_license` enabled (#68).
+
+## [0.12.0] - 2026-12-09
+
+### Added
+
+- Per-account cooldown is reserved for a retryable invalid-license rejection: the account is paused until its retry window and its idle `agy acp` worker is retired. Quota and rate-limit errors stay scoped to the affected model or quota group: `checkModelLimits` uses the cached usage of the model's group, the host applies its own model-scoped cooldown, and another group with available quota on the same account remains usable. Transient capacity errors stay model-scoped (#61, by @ivanarifin).
+- `acp_max_workers` (default `0` = one resident per account): caps resident `agy acp` workers by evicting idle ones least-recently-used first when a new account starts. Busy workers are never killed, so the cap is soft during bursts and the surplus is reclaimed as turns finish (#61, by @ivanarifin).
+- `model_api_max_retries` is passed to every `agy` child as `AGY_CLI_MODEL_API_MAX_RETRIES` when explicitly configured; otherwise the value from the environment is inherited. Set `0` to disable internal retries and fail over immediately, or a higher value to let `agy` retry internally first (#61, by @ivanarifin).
+
+### Fixed
+
+- Antigravity upstream capacity failures (`UNAVAILABLE (code 503): No capacity available ...`) are no longer reported as successful assistant messages. ACP turns that surface the `⚠ ...` capacity banner now return a retryable HTTP 503 even when the failed turn reports usage, so CLIProxyAPI can cool the credential down and retry on another account instead of emitting the banner as model content or an empty HTTP 200. Structured `UNAVAILABLE` errors that `agy` marks as non-retryable no longer force the 120s credential cooldown. The same banner handling recognizes the `⚠ You do not have a valid license of this product ...` notice only as a leading banner. It returns a retryable 503 with a 30s cooldown by default; `auto_disable_invalid_license: true` opts into a terminal result independently of `auto_disable_tos`. The `⚠ Individual quota reached ... Resets in 98h...` banner is now a retryable 429 with the parsed reset delay as the cooldown for the affected model's quota group (other quota groups on the account stay usable) instead of returning the notice as content. The same treatment now covers the `⚠ Antigravity weekly limit ... exhausted; resets at ...` banner, and structured `RESOURCE_EXHAUSTED` errors carry the parsed reset (relative `Resets in ...` or absolute `resets at <RFC3339>`) as `retry_after_seconds`, so CLIProxyAPI cools the credential for the full quota window instead of reusing it seconds later. Accounts that fail Antigravity's eligibility check (`Eligibility check failed ... not eligible for Antigravity`) return `agy_account_not_eligible` with HTTP 403 and a short retryable cooldown. Browser verification can restore access, so eligibility never feeds the Terms of Service disable policy (#56, by @ivanarifin).
+- Antigravity Terms of Service violations (`PERMISSION_DENIED`, reason `TOS_VIOLATION`, or the `This service has been disabled in this account for violation of Terms of Service` message) are now reported as `tos_violation` with HTTP 403. CLIProxyAPI treats that code as credential-terminal and disables the account instead of retrying it forever. Configurable with `auto_disable_tos` (default `false`, opt-in); when off, the error is returned as a non-retryable `agy_permission_denied` (HTTP 403) and the credential is not disabled (#56, by @ivanarifin).
+- Chat-completions tool calls always include `index`, including the first call (`0`), as the OpenAI streaming format requires. Strict clients previously rejected otherwise valid streams (#78).
+
+## [0.11.0] - 2026-12-08
+
+### Added
+
+- `strip_client_metadata` (default `false`): removes standalone `x-anthropic-billing-header:`, `anthropic-version:` and `anthropic-beta:` lines from `system` and `developer` messages before they reach `agy`, in `print`, `acp` and `count_tokens` alike. String content and text parts (`text`, `input_text`, `output_text`, untyped) are both handled; user, assistant and tool messages are never changed (#75).
+- Accounts page: accounts are paginated and can be filtered by email. Usage limits load per account on demand instead of probing every account when the page opens. `GET /v0/management/agy/limits?file=<auth file>` returns one account's limits (#63, by @ivanarifin).
+
+### Changed
+
+- `GET /v0/management/agy/accounts` returns only cached limits by default; add `?limits=1` for the previous behaviour of fetching every signed-in account's limits (#63).
+
+### Fixed
+
+- When `agy usage` reports that an account must be verified, quota refresh returns the non-retryable `agy_validation_required` error, with the Google verification link when one is available, instead of stale quota. The accounts page shows the link, including for cached results (#73, #63, by @ivanarifin).
+
+## [0.10.0] - 2026-12-07
+
+### Added
+
+- Gemini requests that declare Google Search (`googleSearch`, `google_search`, `googleSearchRetrieval`) let the model use agy's built-in `search_web` tool. CLIProxyAPI drops these tools when it translates the request to chat-completions, so the plugin reads them from the original request; other requests keep the no-network policy (#66, by @seiry).
+- A Google Search turn for a Gemini client returns `groundingMetadata` (`webSearchQueries`, `groundingChunks`), taken from agy's `search_web` results through a `PostToolUse` hook that the plugin adds to the account home's global agy config, `<account home>/.gemini/config/hooks.json`. Needs an account home managed by the plugin and a Unix host (#66).
+
+### Changed
+
+- ABI: the plugin now declares the `gemini` executor output format next to `chat-completions`. CLIProxyAPI then hands every Gemini request's response to the plugin instead of translating it: replies, streams and `countTokens` (`{"totalTokens": N}`) are rendered in Gemini format, with streamed reasoning summaries as `thought` parts (#66).
+
+### Fixed
+
+- Client tool calls whose arguments held a backslash, such as the regex `\s`, came back as plain text because the model had to hand-escape them as JSON. The model now writes calls in Anthropic's text format, `<function_calls>` holding `<invoke>`/`<parameter>` blocks. The plugin builds the JSON from the schema, keeping values as text when their type is unclear and stripping at most one line break from each edge (#53, by @maxdewald).
+- Duplicate or undeclared parameters, and values for a parameter whose schema rules out strings that aren't valid JSON of the right broad kind (object, array, or scalar), leave the whole reply as text. Scalars aren't told apart: `true` passes for an `integer`, and the client still validates against its schema. Prior calls whose arguments aren't valid JSON are replayed verbatim. Parameter tags are reserved and have no escape syntax: text that resembles another declared parameter can still be parsed as one (#53).
 
 ### Removed
 
-- The JSON tool-call parser (bare and fenced JSON payloads). Since the bridge builds the prompt, the model only sees the `<invoke>` format, including when earlier calls are replayed.
+- The model-side JSON tool-call parser (bare and `tool_calls`-fenced JSON). Start a fresh ACP session if a session primed before the upgrade keeps emitting the old format: those calls now appear as text. The client API still returns standard JSON `tool_calls` (#53).
+
+## [0.9.0] - 2026-12-07
+
+### Added
+
+- `mode: acp` streams `agent_thought_chunk` reasoning summaries as `reasoning_content`, so clients can show the model's thinking (#50).
+- `max_prompt_action: trim`: in `mode: acp`, a full prompt over `max_prompt_bytes` drops the oldest middle messages (after the system messages and the first user message) and marks the gap, so the newest messages stay complete without a staged-file read. When trimming cannot fit, or the request has attachments, the full prompt is staged; follow-ups and `mode: print` stage too (#71, based on #48 by @Skeptomenos).
+- `acp_session_idle_ttl`, `acp_oneshot_session_ttl` and `acp_session_cache_size` for `mode: acp` session reuse (defaults unchanged: `30m`, `30m`, `256`). Long agent loops can keep their session through long tool runs, and one-shot tool-less turns can expire quickly instead of crowding agent sessions out of the cache. A lowered cache size applies immediately (#69, based on #47 by @Skeptomenos).
+
+### Changed
+
+- A staged prompt is now read in one round: the handoff lists every `read_file` range the file needs and asks `agy` to issue them in parallel, in both modes and for staged ACP follow-ups. Before, `agy` read a chunk, looked at it, then read the rest, which took 2–3 model round trips (#67).
+
+### Fixed
+
+- `mode: acp`: an empty assistant reply no longer closes the session of a conversation with history. The session is kept under the whole submitted turn, so the client's exact retry continues it (the turn's messages are resent with a short note) instead of replaying the whole history. A different follow-up that shares the same history does not continue it (#70, based on #46 by @Skeptomenos).
+- `mode: acp` no longer resumes a session that sat idle past its TTL when nothing else had swept the cache; expiry is now checked on lookup, and expired sessions are closed outside the cache lock (#69).
+
+## [0.8.0] - 2026-12-05
+
+### Changed
+
+- Fetch account quotas with the official `agy usage --json` command. Older CLI builds that reject the subcommand fall back to the read-only `/usage` command.
+
+### Fixed
+
+- `mode: acp` now honors `max_prompt_action: stage` (the default): a prompt over `max_prompt_bytes` is written to a private file that `agy` reads in full, instead of being sent inline where `agy` drops its tail and with it the newest user message. A reused session stays reused, and only its new messages are staged. Non-streaming responses report the staged size like `mode: print` (#52).
+- The cleanup of abandoned staged prompts no longer removes the file of a turn that is still running, which could happen to turns longer than one hour (`print_timeout` above `1h`) in both modes.
+- Model metadata now reports the effort levels advertised by each model’s agy variants (#54).
 
 ## [0.7.1] - 2026-11-26
 

@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Antigravity reports per-account usage limits through the `/usage` slash command:
+// Antigravity reports per-account usage limits through the `agy usage` command:
 // models are grouped, and every group has a weekly and a five-hour bucket.
 
 type agyLimitBucket struct {
@@ -49,13 +54,11 @@ type agyUsageCommandOutput struct {
 
 // exhausted reports whether an enabled bucket has no quota left and has not reset yet.
 func (b agyLimitBucket) exhausted(now time.Time) bool {
-	if b.Disabled || b.RemainingFraction == nil || *b.RemainingFraction > 0 {
+	if b.Disabled || b.RemainingFraction == nil || *b.RemainingFraction != 0 {
 		return false
 	}
-	if reset, ok := b.resetAt(); ok && !reset.After(now) {
-		return false
-	}
-	return true
+	reset, ok := b.resetAt()
+	return ok && reset.After(now)
 }
 
 func (b agyLimitBucket) resetAt() (time.Time, bool) {
@@ -66,42 +69,37 @@ func (b agyLimitBucket) resetAt() (time.Time, bool) {
 	return t, err == nil
 }
 
-// groupModelSlugs returns slugified model names from "Models within this group: A, B, C".
-func (g agyLimitGroup) groupModelSlugs() []string {
-	desc := g.Description
-	if idx := strings.IndexByte(desc, ':'); idx >= 0 {
-		desc = desc[idx+1:]
-	}
-	var slugs []string
-	for _, name := range strings.Split(desc, ",") {
-		if slug := slugifyModelLabel(stripEffortLabel(name)); slug != "" {
-			slugs = append(slugs, slug)
-		}
-	}
-	return slugs
+func quotaModelSlug(model string) string {
+	slug := slugifyModelLabel(model)
+	return strings.TrimSuffix(stripEffortSuffix(slug), "-thinking")
 }
 
-// groupForModel finds the limit group whose model list matches the native agy model,
-// e.g. "claude-opus-4-6-thinking" belongs to the group listing "Claude Opus 4.6".
+// Only an explicit, unambiguous usage list establishes shared quota. A model
+// sharing a prefix with a listed model may belong to a different group.
 func (l *agyLimits) groupForModel(nativeModel string) *agyLimitGroup {
-	if l == nil {
+	slug := quotaModelSlug(nativeModel)
+	if l == nil || slug == "" || slug == "default" {
 		return nil
 	}
-	slug := slugifyModelLabel(nativeModel)
-	if slug == "" {
-		return nil
-	}
-	var best *agyLimitGroup
-	bestLen := 0
+	var match *agyLimitGroup
 	for i := range l.Groups {
-		for _, candidate := range l.Groups[i].groupModelSlugs() {
-			if (slug == candidate || strings.HasPrefix(slug, candidate+"-")) && len(candidate) > bestLen {
-				best = &l.Groups[i]
-				bestLen = len(candidate)
+		group := &l.Groups[i]
+		label, names, ok := strings.Cut(group.Description, ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(label), "Models within this group") {
+			continue
+		}
+		for _, name := range strings.Split(names, ",") {
+			if quotaModelSlug(name) != slug {
+				continue
 			}
+			if match != nil {
+				return nil
+			}
+			match = group
+			break
 		}
 	}
-	return best
+	return match
 }
 
 func parseAgyUsageOutput(raw []byte) (agyLimits, error) {
@@ -132,33 +130,103 @@ func fetchAgyLimits(cfg pluginConfig) (agyLimits, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	// Slash commands are deliberately enabled here: the prompt is our fixed "/usage", never client text.
-	binPath := resolveBinaryPath(cfg.BinaryPath)
-	cmd := exec.CommandContext(ctx, binPath, "--output-format", "json", "--print-timeout", "30s")
+	limits, err, unsupported := runAgyUsage(ctx, cfg, false)
+	if !unsupported {
+		return limits, err
+	}
+	// Older agy builds only expose the read-only quota command via print mode.
+	limits, err, _ = runAgyUsage(ctx, cfg, true)
+	return limits, err
+}
+
+func runAgyUsage(ctx context.Context, cfg pluginConfig, legacy bool) (agyLimits, error, bool) {
+	args := []string{"usage", "--json"}
+	if legacy {
+		args = []string{"--output-format", "json", "--print-timeout", "30s"}
+	}
+	cmd := exec.CommandContext(ctx, resolveBinaryPath(cfg.BinaryPath), args...)
 	if cfg.Workdir != "" {
 		cmd.Dir = cfg.Workdir
 	}
 	applyAccountEnv(cmd, cfg)
 	configureSysProcAttr(cmd)
-	cmd.Stdin = strings.NewReader("/usage\n")
+	if legacy {
+		cmd.Stdin = strings.NewReader("/usage\n")
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return agyLimits{}, classifyAgyError(err, stderr.String())
+		return agyLimits{}, classifyAgyError(err, stderr.String()), false
 	}
 	activeProcesses.add(cmd)
 	errWait := cmd.Wait()
 	activeProcesses.remove(cmd)
-
+	if ctx.Err() != nil {
+		return agyLimits{}, fmt.Errorf("agy usage: %w", ctx.Err()), false
+	}
+	if errWait != nil {
+		if challenge := agyQuotaVerificationError(stderr.String() + "\n" + stdout.String()); challenge != nil {
+			return agyLimits{}, challenge, false
+		}
+		return agyLimits{}, classifyAgyError(errWait, stderr.String()), !legacy && unsupportedAgyUsage(stderr.String())
+	}
 	limits, err := parseAgyUsageOutput(stdout.Bytes())
 	if err != nil {
-		if errWait != nil {
-			return agyLimits{}, classifyAgyError(errWait, stderr.String())
+		if challenge := agyQuotaVerificationError(stderr.String() + "\n" + stdout.String()); challenge != nil {
+			return agyLimits{}, challenge, false
 		}
-		return agyLimits{}, err
 	}
-	return limits, nil
+	return limits, err, false
+}
+
+const agyQuotaVerificationCode = "agy_validation_required"
+
+var agyQuotaVerificationMarker = regexp.MustCompile(`(?i)\b(?:VALIDATION_REQUIRED|verify your account to continue|please verify your account in your browser to continue)\b`)
+var agyQuotaVerificationCandidate = regexp.MustCompile(`(?i)https://[^\s<>"'\\]+`)
+
+// Detect the challenge only for the usage command. Verification is not a generic
+// permission failure, rate limit, or a signal to change an account's state.
+func agyQuotaVerificationError(stderr string) error {
+	structured, _, text := splitAgyStderr(stderr)
+	if !strings.EqualFold(structured.Reason, "VALIDATION_REQUIRED") &&
+		!agyQuotaVerificationMarker.MatchString(text) && !agyQuotaVerificationMarker.MatchString(structured.ShortError) {
+		return nil
+	}
+	message := "Verify your account to continue"
+	if link := agyQuotaVerificationURL(text + "\n" + structured.ShortError); link != "" {
+		message += ": " + link
+	}
+	return pError(agyQuotaVerificationCode, message, http.StatusForbidden)
+}
+
+func agyQuotaVerificationURL(text string) string {
+	text = strings.NewReplacer(`\/`, `/`, `\u0026`, `&`).Replace(text)
+	for _, candidate := range agyQuotaVerificationCandidate.FindAllString(text, -1) {
+		link, err := url.Parse(candidate)
+		if err == nil && link.Scheme == "https" && strings.EqualFold(link.Host, "accounts.google.com") &&
+			link.User == nil && link.EscapedPath() == "/v3/signin/continue" && link.RawQuery != "" && link.Fragment == "" {
+			return link.String()
+		}
+	}
+	return ""
+}
+
+func isAgyQuotaVerificationError(err error) bool {
+	var pe *pluginError
+	return errors.As(err, &pe) && pe.Code == agyQuotaVerificationCode
+}
+
+func unsupportedAgyUsage(stderr string) bool {
+	for _, line := range strings.Split(strings.ToLower(stderr), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "error:"))
+		for _, prefix := range []string{"unexpected argument ", "unknown command ", "unrecognized subcommand "} {
+			if argument, ok := strings.CutPrefix(line, prefix); ok && strings.Trim(argument, " \t.\"'`") == "usage" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type limitsCache struct {
@@ -168,7 +236,10 @@ type limitsCache struct {
 	binaryPath string
 	lastErr    error
 	stale      bool
-	refreshing bool
+	// invalidated stays set from markAccountLimitsStale until a probe that
+	// started afterwards finishes, so enforcement keeps waiting for it.
+	invalidated bool
+	refreshing  chan struct{}
 }
 
 // limitsState holds one cache per account home ("" is the CLIProxyAPI process HOME).
@@ -205,73 +276,94 @@ func invalidateLimits() {
 	limitsState.Unlock()
 }
 
-// markLimitsStale forces the next lookup to refresh, e.g. after agy reports a quota error.
-func markLimitsStale() {
-	limitsState.Lock()
-	defer limitsState.Unlock()
-	for _, c := range limitsState.byHome {
-		c.Lock()
-		c.stale = true
-		c.Unlock()
+// peekLimits returns the cached limits without starting a refresh. The accounts
+// list uses it so opening the page never spawns an agy process per account.
+func peekLimits(cfg pluginConfig) (*agyLimits, time.Time, error) {
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	defer c.Unlock()
+	if c.binaryPath != cfg.BinaryPath {
+		return nil, time.Time{}, nil
 	}
+	return c.limits, c.fetchedAt, c.lastErr
 }
 
 func (c *limitsCache) needsRefreshLocked(cfg pluginConfig) bool {
 	return c.stale || c.binaryPath != cfg.BinaryPath || time.Since(c.fetchedAt) >= limitsRefreshInterval(cfg)
 }
 
-func (c *limitsCache) store(cfg pluginConfig, limits agyLimits, err error) {
-	c.Lock()
-	defer c.Unlock()
-	binaryChanged := c.binaryPath != cfg.BinaryPath
-	c.refreshing = false
-	c.fetchedAt = time.Now()
-	c.binaryPath = cfg.BinaryPath
-	c.stale = false
-	c.lastErr = err
-	if err == nil {
-		c.limits = &limits
-	} else if binaryChanged {
-		c.limits = nil
+// Start one probe for all readers. Consume the stale flag at launch, not
+// completion: a generation error during the probe requires another snapshot.
+func (c *limitsCache) refreshLocked(cfg pluginConfig) chan struct{} {
+	if c.refreshing != nil {
+		return c.refreshing
 	}
+	done := make(chan struct{})
+	c.refreshing = done
+	c.stale = false
+	fetch := fetchLimitsFunc
+	go func() {
+		limits, err := fetch(cfg)
+		c.Lock()
+		defer c.Unlock()
+		if err == nil {
+			c.limits = &limits
+		} else if c.binaryPath != cfg.BinaryPath {
+			c.limits = nil
+		}
+		c.binaryPath = cfg.BinaryPath
+		c.fetchedAt = time.Now()
+		c.lastErr = err
+		c.invalidated = c.stale
+		c.refreshing = nil
+		close(done)
+	}()
+	return done
 }
 
-// currentLimits returns the cached limits, refreshing synchronously when they are stale.
-func currentLimits(cfg pluginConfig) (*agyLimits, time.Time, error) {
+// Management waits for a probe, headers never wait, and enforcement has one
+// time budget even when a concurrent invalidation requires a second probe.
+func lookupLimits(cfg pluginConfig, wait time.Duration) (*agyLimits, time.Time, error) {
 	c := limitsCacheFor(cfg)
-	c.Lock()
-	if !c.needsRefreshLocked(cfg) {
-		limits, fetchedAt, lastErr := c.limits, c.fetchedAt, c.lastErr
-		c.Unlock()
-		return limits, fetchedAt, lastErr
-	}
-	c.refreshing = true
-	c.Unlock()
-
-	limits, err := fetchLimitsFunc(cfg)
-	c.store(cfg, limits, err)
-
+	var timeout <-chan time.Time
 	c.Lock()
 	defer c.Unlock()
+	// Only a cold or invalidated cache is worth blocking for. A snapshot that
+	// merely aged past the refresh interval is served while it refreshes.
+	if wait > 0 && c.limits != nil && !c.stale && !c.invalidated && c.binaryPath == cfg.BinaryPath {
+		wait = 0
+	}
+refresh:
+	for attempts := 0; attempts < 2 && (c.refreshing != nil || c.needsRefreshLocked(cfg)); attempts++ {
+		done := c.refreshLocked(cfg)
+		if wait == 0 {
+			break
+		}
+		if wait > 0 && timeout == nil {
+			timeout = time.After(wait)
+		}
+		c.Unlock()
+		select {
+		case <-done:
+			c.Lock()
+		case <-timeout:
+			c.Lock()
+			break refresh
+		}
+	}
+	if c.binaryPath != cfg.BinaryPath {
+		return nil, time.Time{}, nil
+	}
 	return c.limits, c.fetchedAt, c.lastErr
 }
 
-// cachedLimits never blocks on agy: it returns what is cached and refreshes in the background.
+func currentLimits(cfg pluginConfig) (*agyLimits, time.Time, error) {
+	return lookupLimits(cfg, -1)
+}
+
 func cachedLimits(cfg pluginConfig) *agyLimits {
-	c := limitsCacheFor(cfg)
-	c.Lock()
-	defer c.Unlock()
-	if c.needsRefreshLocked(cfg) && !c.refreshing {
-		c.refreshing = true
-		go func() {
-			limits, err := fetchLimitsFunc(cfg)
-			c.store(cfg, limits, err)
-		}()
-	}
-	if c.binaryPath != cfg.BinaryPath {
-		return nil
-	}
-	return c.limits
+	limits, _, _ := lookupLimits(cfg, 0)
+	return limits
 }
 
 // checkModelLimits rejects a request up front when the model's quota group is known to be exhausted.
@@ -279,7 +371,11 @@ func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 	if !cfg.LimitsTracking || !cfg.EnforceLimits {
 		return nil
 	}
-	group := cachedLimits(cfg).groupForModel(nativeModel)
+	if strings.TrimSpace(nativeModel) == "" {
+		return nil
+	}
+	limits, _, _ := lookupLimits(cfg, 750*time.Millisecond)
+	group := limits.groupForModel(nativeModel)
 	if group == nil {
 		return nil
 	}
@@ -289,12 +385,11 @@ func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 			continue
 		}
 		msg := fmt.Sprintf("Antigravity %s limit for %s is exhausted", nonEmpty(b.Window, b.ID), group.Name)
-		retryAfter := 0
-		if reset, ok := b.resetAt(); ok {
-			msg += fmt.Sprintf("; resets at %s (in %s)", reset.UTC().Format(time.RFC3339), reset.Sub(now).Round(time.Minute))
-			retryAfter = int(math.Ceil(reset.Sub(now).Seconds()))
-		}
-		return &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+		reset, _ := b.resetAt()
+		msg += fmt.Sprintf("; resets at %s (in %s)", reset.UTC().Format(time.RFC3339), reset.Sub(now).Round(time.Minute))
+		retryAfter := int(math.Ceil(reset.Sub(now).Seconds()))
+		err := &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+		return err
 	}
 	return nil
 }
@@ -377,14 +472,83 @@ type managementResponse struct {
 }
 
 type limitsReport struct {
-	Provider    string          `json:"provider"`
-	Tracking    bool            `json:"tracking"`
-	FetchedAt   string          `json:"fetched_at,omitempty"`
-	Description string          `json:"description,omitempty"`
-	Groups      []agyLimitGroup `json:"groups"`
-	Error       string          `json:"error,omitempty"`
+	Provider        string          `json:"provider"`
+	Tracking        bool            `json:"tracking"`
+	FetchedAt       string          `json:"fetched_at,omitempty"`
+	Description     string          `json:"description,omitempty"`
+	Groups          []agyLimitGroup `json:"groups"`
+	Error           string          `json:"error,omitempty"`
+	Code            string          `json:"code,omitempty"`
+	VerificationURL string          `json:"verification_url,omitempty"`
 }
 
+// handleAccountLimits returns the usage limits for one auth file. The accounts
+// page calls it only when the user asks for an account's limits, so loading the
+// page never probes every account at once.
+func handleAccountLimits(cfg pluginConfig, authDir, file string, refresh bool) managementResponse {
+	name := filepath.Base(file)
+	if name != file || !strings.HasSuffix(strings.ToLower(name), ".json") {
+		return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": "invalid account file"})
+	}
+	raw, err := os.ReadFile(filepath.Join(authDir, name))
+	if os.IsNotExist(err) {
+		return jsonManagementResponse(http.StatusNotFound, map[string]string{"error": "account file not found"})
+	}
+	if err != nil {
+		return jsonManagementResponse(http.StatusInternalServerError, map[string]string{"error": "could not read account file"})
+	}
+	var meta map[string]any
+	if json.Unmarshal(raw, &meta) != nil {
+		return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": "invalid account file"})
+	}
+	if typ, _ := meta["type"].(string); !strings.EqualFold(typ, providerID) {
+		return jsonManagementResponse(http.StatusNotFound, map[string]string{"error": "not an antigravity account"})
+	}
+	accCfg, err := withAccount(cfg, meta)
+	if err != nil {
+		return jsonManagementResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	}
+	report := limitsReport{Provider: providerID, Tracking: cfg.LimitsTracking, Groups: []agyLimitGroup{}}
+	if !cfg.LimitsTracking {
+		return jsonManagementResponse(http.StatusOK, report)
+	}
+	home := accCfg.AccountHome
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if !accountSignedIn(home) {
+		report.Error = "account is not signed in"
+		return jsonManagementResponse(http.StatusOK, report)
+	}
+	if refresh {
+		markAccountLimitsStale(accCfg)
+	}
+	limits, fetchedAt, limitErr := currentLimits(accCfg)
+	if limits != nil {
+		report.Description = limits.Description
+		report.Groups = limits.Groups
+	}
+	if !fetchedAt.IsZero() {
+		report.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+	}
+	status := http.StatusOK
+	if limitErr != nil {
+		report.Error = limitErr.Error()
+		if isAgyQuotaVerificationError(limitErr) {
+			report.Code = agyQuotaVerificationCode
+			report.VerificationURL = agyQuotaVerificationURL(report.Error)
+			report.Error = "Verify your account to continue."
+			report.Groups = []agyLimitGroup{}
+			report.FetchedAt = ""
+			report.Description = ""
+		} else if limits == nil {
+			status = http.StatusBadGateway
+		}
+	}
+	resp := jsonManagementResponse(status, report)
+	resp.Headers.Set("Cache-Control", "no-store")
+	return resp
+}
 func handleManagement(req managementRequest) managementResponse {
 	path := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(req.Path), "/v0/management"), "/")
 	// Resource pages are served without management auth: only the static page lives there.
@@ -404,8 +568,16 @@ func handleManagement(req managementRequest) managementResponse {
 
 	switch path {
 	case limitsManagementPath:
+		if files := req.Query["file"]; len(files) > 0 && files[0] != "" {
+			file := files[0]
+			return handleAccountLimits(currentConfig(), currentAuthDir(), file, refresh)
+		}
 	case accountsManagementPath:
-		resp := jsonManagementResponse(http.StatusOK, listAccounts(currentConfig(), currentAuthDir(), refresh))
+		eager := false
+		if v := firstQueryValue(req.Query, "limits"); v != "" && v != "0" && !strings.EqualFold(v, "false") {
+			eager = true
+		}
+		resp := jsonManagementResponse(http.StatusOK, listAccounts(currentConfig(), currentAuthDir(), refresh, eager))
 		resp.Headers.Set("Cache-Control", "no-store")
 		return resp
 	default:
@@ -431,7 +603,14 @@ func handleManagement(req managementRequest) managementResponse {
 	status := http.StatusOK
 	if err != nil {
 		report.Error = err.Error()
-		if limits == nil {
+		if isAgyQuotaVerificationError(err) {
+			report.Code = agyQuotaVerificationCode
+			report.VerificationURL = agyQuotaVerificationURL(report.Error)
+			report.Error = "Verify your account to continue."
+			report.Groups = []agyLimitGroup{}
+			report.FetchedAt = ""
+			report.Description = ""
+		} else if limits == nil {
 			status = http.StatusBadGateway
 		}
 	}

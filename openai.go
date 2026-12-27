@@ -3,21 +3,23 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+
 	"unicode/utf8"
 )
 
@@ -33,6 +35,7 @@ type chatCompletionRequest struct {
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	conversationFields
 	ReplaySummary string `json:"agy_replay_summary,omitempty"`
+	WebSearch     bool   `json:"-"`
 }
 
 type chatMessage struct {
@@ -44,7 +47,7 @@ type chatMessage struct {
 }
 
 type openAIToolCall struct {
-	Index    int                    `json:"index,omitempty"`
+	Index    int                    `json:"index"`
 	ID       string                 `json:"id"`
 	Type     string                 `json:"type"`
 	Function openAIFunctionCallDesc `json:"function"`
@@ -88,57 +91,160 @@ func addHandoffContext(req *chatCompletionRequest) error {
 const (
 	bridgeReadPolicy       = "You have no filesystem, shell, network, or editor tools for this request: do not read files, run commands, or inspect the environment. Answer from the conversation text alone, and never leave the reply empty.\n\n"
 	bridgeReadPolicyStaged = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. Answer from it, and never leave the reply empty.\n\n"
+
+	bridgeReadPolicyMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. Read only the files listed under Staged attachments and nothing else. Answer from their contents, and never leave the reply empty.\n\n"
+	// The staged+media variant is only used when an oversized prompt that also
+	// carries attachments is handed off through a staged request file.
+	bridgeReadPolicyStagedMedia = "You have no shell, editor, or network tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then only the files listed under Staged attachments, and nothing else. Answer from them, and never leave the reply empty.\n\n"
+
+	bridgeSearchPolicy       = "You have no filesystem, shell, editor, browser, or URL-fetching tools for this request: do not read files, run commands, or inspect the environment. " + webSearchAllowance + "Answer from the conversation text and those search results, and never leave the reply empty.\n\n"
+	bridgeSearchPolicyStaged = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file and nothing else. " + webSearchAllowance + "Never leave the reply empty.\n\n"
+
+	bridgeSearchPolicyMedia       = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. Read only the files listed under Staged attachments and nothing else. " + webSearchAllowance + "Answer from their contents and those search results, and never leave the reply empty.\n\n"
+	bridgeSearchPolicyStagedMedia = "You have no shell, editor, browser, or URL-fetching tools for this request: do not modify files, run commands, or inspect the environment. The caller will name exactly one request file; read only that file, and then only the files listed under Staged attachments, and nothing else. " + webSearchAllowance + "Answer from them and those search results, and never leave the reply empty.\n\n"
+
+	webSearchAllowance = "Web search is enabled: use your search_web tool when the answer needs current or external information, and cite the source URLs you rely on. "
+	webSearchTurnNote  = "Web search is enabled for this turn: use your search_web tool when the answer needs current or external information, and cite the source URLs you rely on.\n\n"
 )
 
-func buildChatPrompt(req chatCompletionRequest, convID, workdir string) (string, error) {
-	return buildChatPromptWithAttachments(req, convID, workdir, false, nil)
+// bridgePreamble opens a prompt that starts a fresh agy session.
+func bridgePreamble(staged, media, webSearch bool) string {
+	return "You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n" +
+		"Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n" +
+		bridgePolicy(staged, media, webSearch)
 }
 
-// buildChatPromptFor renders the forwarded prompt. When staged is true the
-// preamble permits reading the single request file that the handoff names.
-func buildChatPromptFor(req chatCompletionRequest, convID, workdir string, staged bool) (string, error) {
-	return buildChatPromptWithAttachments(req, convID, workdir, staged, nil)
+func bridgePolicy(staged, media, webSearch bool) string {
+	switch {
+	case staged && media && webSearch:
+		return bridgeSearchPolicyStagedMedia
+	case staged && media:
+		return bridgeReadPolicyStagedMedia
+	case media && webSearch:
+		return bridgeSearchPolicyMedia
+	case media:
+		return bridgeReadPolicyMedia
+	case staged && webSearch:
+		return bridgeSearchPolicyStaged
+	case staged:
+		return bridgeReadPolicyStaged
+	case webSearch:
+		return bridgeSearchPolicy
+	}
+	return bridgeReadPolicy
+}
+
+// withStagedPreamble lets a prompt that was built once (building fetches ACP attachments) be staged.
+func withStagedPreamble(prompt string) string {
+	for _, media := range []bool{false, true} {
+		for _, webSearch := range []bool{false, true} {
+			if rest, ok := strings.CutPrefix(prompt, bridgePreamble(false, media, webSearch)); ok {
+				return bridgePreamble(true, media, webSearch) + rest
+			}
+		}
+	}
+	// A resumed media turn starts with the read policy alone.
+	if rest, ok := strings.CutPrefix(prompt, bridgeReadPolicyMedia); ok {
+		return bridgeReadPolicyStagedMedia + rest
+	}
+	if rest, ok := strings.CutPrefix(prompt, bridgeSearchPolicyMedia); ok {
+		return bridgeSearchPolicyStagedMedia + rest
+	}
+	return prompt
+}
+
+func buildChatPrompt(req chatCompletionRequest, convID, workdir string) (string, error) {
+	return buildChatPromptWithAttachments(req, convID, workdir, false, nil, nil)
+}
+
+// buildChatPromptTracked renders the print prompt and returns the staged media
+// paths whose cache references stay held. The caller must release them once agy
+// exits, including error and cancellation paths.
+func buildChatPromptTracked(req chatCompletionRequest, convID, workdir string) (string, []string, error) {
+	var mediaRefs []string
+	prompt, err := buildChatPromptWithAttachments(req, convID, workdir, false, nil, &mediaRefs)
+	return prompt, mediaRefs, err
+}
+
+func hasToolCalls(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var calls []json.RawMessage
+	return json.Unmarshal(raw, &calls) != nil || len(calls) != 0
+}
+
+func currentTurnStart(messages []chatMessage) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if strings.EqualFold(strings.TrimSpace(messages[i].Role), "assistant") && !hasToolCalls(messages[i].ToolCalls) {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 // buildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
-func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock) (string, error) {
+func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string) (string, error) {
+	return renderChatPrompt(req, convID, workdir, staged, attachments, mediaRefs, currentTurnStart(req.Messages), nil)
+}
+
+func renderChatPrompt(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, mediaRefs *[]string, turnStart int, layout *replayLayout) (string, error) {
 	messages := req.Messages
 	if convID != "" {
-		// When resuming an existing conversation, only include messages after the last
-		// assistant response to avoid duplicating history already stored in agy's session.
-		lastAssistantIdx := -1
+		// The native session already saw the last assistant message, even if
+		// it requested tools and the media turn is still in progress.
 		for i := len(messages) - 1; i >= 0; i-- {
 			if strings.EqualFold(strings.TrimSpace(messages[i].Role), "assistant") {
-				lastAssistantIdx = i
+				if i+1 < len(messages) {
+					messages = messages[i+1:]
+					turnStart = max(0, turnStart-i-1)
+				}
 				break
 			}
 		}
-		if lastAssistantIdx >= 0 && lastAssistantIdx < len(messages)-1 {
-			messages = messages[lastAssistantIdx+1:]
-		}
 	}
 
-	// For a single user message in a resumed conversation without tools, pass the content directly.
-	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && messages[0].ToolCallID == "" && len(messages[0].ToolCalls) == 0 {
-		content, err := messageContent(messages[0].Content, workdir, attachments)
+	prefix := func() string {
+		// Print mode stages media into mediaRefs; ACP mode links it as resource_link
+		// attachments. Either way the model must be allowed to read those files.
+		var mediaPaths []string
+		if mediaRefs != nil {
+			mediaPaths = append(mediaPaths, *mediaRefs...)
+		}
+		if attachments != nil {
+			for _, p := range mediaPathsFromBlocks(*attachments) {
+				if !slices.Contains(mediaPaths, p) {
+					mediaPaths = append(mediaPaths, p)
+				}
+			}
+		}
+		media := len(mediaPaths) > 0
+		var b strings.Builder
+		if convID == "" {
+			b.WriteString(bridgePreamble(staged, media, req.WebSearch))
+		} else if media {
+			b.WriteString(bridgePolicy(staged, true, req.WebSearch))
+		} else if req.WebSearch {
+			b.WriteString(webSearchTurnNote)
+		}
+		if media {
+			writeAttachmentPaths(&b, "Staged attachments:", mediaPaths)
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+
+	// Keep the native resume fast path for a single plain user message.
+	if convID != "" && len(messages) == 1 && (strings.TrimSpace(messages[0].Role) == "" || strings.EqualFold(strings.TrimSpace(messages[0].Role), "user")) && len(req.Tools) == 0 && !req.WebSearch && messages[0].ToolCallID == "" && !hasToolCalls(messages[0].ToolCalls) {
+		content, err := messageContent(messages[0].Content, workdir, attachments, mediaRefs, true)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message: %v", err), http.StatusBadRequest)
 		}
-		return content, nil
+		return prefix() + content, nil
 	}
 
 	var b strings.Builder
-	if convID == "" {
-		b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
-		b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
-		if staged {
-			b.WriteString(bridgeReadPolicyStaged)
-		} else {
-			b.WriteString(bridgeReadPolicy)
-		}
-	}
-
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
 	// from the tail, so a trailing instruction block is the first thing to be lost.
 	if len(req.Tools) > 0 {
@@ -146,11 +252,15 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 	}
 
 	for i, msg := range messages {
+		// Record real message boundaries rather than searching untrusted transcript text.
+		if layout != nil && i > 0 && canonRole(msg.Role) != "tool" {
+			layout.boundaries = append(layout.boundaries, b.Len())
+		}
 		role := strings.TrimSpace(strings.ToLower(msg.Role))
 		if role == "" {
 			role = "user"
 		}
-		content, err := messageContent(msg.Content, workdir, attachments)
+		content, err := messageContent(msg.Content, workdir, attachments, mediaRefs, i >= turnStart)
 		if err != nil {
 			return "", pError(errorCodeRequestScoped, fmt.Sprintf("message %d: %v", i+1, err), http.StatusBadRequest)
 		}
@@ -169,27 +279,44 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		}
 		b.WriteString(" ---\n")
 		if content != "" {
+			if layout != nil && role == "tool" && len(content) >= 4096 && len(msg.Content) > 0 && msg.Content[0] == '"' {
+				layout.results = append(layout.results, resultSpan{b.Len(), len(content), i + 1})
+			}
 			b.WriteString(content)
 			if !strings.HasSuffix(content, "\n") {
 				b.WriteByte('\n')
 			}
 		}
-		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" && string(msg.ToolCalls) != "[]" {
+		if hasToolCalls(msg.ToolCalls) {
 			b.WriteString("Prior assistant tool calls:\n")
 			// Replayed in the format the model is asked to answer in.
 			var calls []openAIToolCall
-			if json.Unmarshal(msg.ToolCalls, &calls) != nil {
+			decoded := json.Unmarshal(msg.ToolCalls, &calls) == nil
+			argsByCall := make([]map[string]json.RawMessage, len(calls))
+			for i, call := range calls {
+				if strings.TrimSpace(call.Function.Arguments) != "" && json.Unmarshal([]byte(call.Function.Arguments), &argsByCall[i]) != nil {
+					decoded = false
+				}
+			}
+			// Keep undecodable arguments verbatim rather than replaying an empty call.
+			if !decoded {
 				b.WriteString(compactJSON(string(msg.ToolCalls)) + "\n")
 				continue
 			}
 			b.WriteString("<function_calls>\n")
-			for _, call := range calls {
-				var args map[string]json.RawMessage
-				_ = json.Unmarshal([]byte(call.Function.Arguments), &args)
+			for i, call := range calls {
+				args := argsByCall[i]
 				b.WriteString("<invoke name=\"" + call.Function.Name + "\" id=\"" + call.ID + "\">\n")
 				for _, key := range slices.Sorted(maps.Keys(args)) {
 					text := string(args[key])
 					_ = json.Unmarshal(args[key], &text)
+					// Add a formatting newline where replay would otherwise lose one.
+					if strings.HasPrefix(text, "\n") || strings.HasPrefix(text, "\r\n") {
+						text = "\n" + text
+					}
+					if strings.HasSuffix(text, "\n") {
+						text += "\n"
+					}
 					b.WriteString("<parameter name=\"" + key + "\">" + text + "</parameter>\n")
 				}
 				b.WriteString("</invoke>\n")
@@ -198,7 +325,14 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 		}
 	}
 
-	return b.String(), nil
+	head := prefix()
+	if layout != nil {
+		layout.head = len(head)
+		for i := range layout.boundaries {
+			layout.boundaries[i] += len(head)
+		}
+	}
+	return head + b.String(), nil
 }
 
 // writeToolInstruction renders the client-side tool calling contract.
@@ -216,8 +350,11 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	}
 	b.WriteString("\nIf a client tool call is needed, reply ONLY with this block, one <invoke> per call:\n")
 	b.WriteString("<function_calls>\n<invoke name=\"tool_name\">\n<parameter name=\"param_name\">value</parameter>\n</invoke>\n</function_calls>\n")
-	b.WriteString("String and scalar parameters are written as is, without quoting or escaping; lists and objects use JSON.\n")
+	b.WriteString("Write strings without quoting or escaping. Use JSON for lists and objects, and for scalars only if the schema rules out strings. One line break next to each parameter tag is removed.\n")
+	b.WriteString("For example, a string parameter can contain a literal newline, but a JSON object containing a string must encode that newline as \\n inside the JSON string.\n")
+	b.WriteString("Use only declared parameter names, once per call. Parameter tags are reserved; do not include them in values.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without a <function_calls> block.\n")
+	b.WriteString("Stop immediately after </function_calls> with no trailing text, dividers, or status banners. Never simulate tool results, subsequent user turns, or client messages.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
 
@@ -233,6 +370,9 @@ func promptStagingDir() string {
 
 // stagingDirOverride lets tests isolate the staging root.
 var stagingDirOverride string
+
+// activeStagedDirs holds the turn directories still in use, which the sweep must not remove.
+var activeStagedDirs sync.Map
 
 // ensurePrivateStagingDir creates the staging root and refuses to use one another
 // local user could control. MkdirAll keeps an existing directory's mode and owner,
@@ -257,6 +397,23 @@ func ensurePrivateStagingDir() (string, error) {
 	return dir, nil
 }
 
+// sweepStaleStagingDirs removes staging directories older than an hour that are not active.
+func sweepStaleStagingDirs(base string) {
+	entries, readErr := os.ReadDir(base)
+	if readErr != nil {
+		return
+	}
+	for _, entry := range entries {
+		stale := filepath.Join(base, entry.Name())
+		if _, active := activeStagedDirs.Load(stale); active {
+			continue
+		}
+		if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
+			_ = os.RemoveAll(stale)
+		}
+	}
+}
+
 // writePromptFile stages an oversized prompt in its own private directory and
 // returns the file path. The caller removes the directory when the turn ends.
 func writePromptFile(prompt string) (string, error) {
@@ -264,14 +421,8 @@ func writePromptFile(prompt string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Sweep directories left behind by a crashed turn.
-	if entries, readErr := os.ReadDir(base); readErr == nil {
-		for _, entry := range entries {
-			if info, statErr := entry.Info(); statErr == nil && time.Since(info.ModTime()) > time.Hour {
-				_ = os.RemoveAll(filepath.Join(base, entry.Name()))
-			}
-		}
-	}
+	// Sweep directories left behind by a crashed turn. A turn can outlast the hour (print_timeout), so its directory is skipped.
+	sweepStaleStagingDirs(base)
 	dir, err := os.MkdirTemp(base, "turn-")
 	if err != nil {
 		return "", err
@@ -292,6 +443,7 @@ func writePromptFile(prompt string) (string, error) {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
+	activeStagedDirs.Store(filepath.Dir(path), struct{}{})
 	return path, nil
 }
 
@@ -301,6 +453,7 @@ func removeStagedPrompt(path string) {
 		return
 	}
 	dir := filepath.Dir(path)
+	activeStagedDirs.Delete(dir)
 	// Only clean up directories this plugin created.
 	if filepath.Dir(dir) == promptStagingDir() && strings.HasPrefix(filepath.Base(dir), "turn-") {
 		_ = os.RemoveAll(dir)
@@ -309,15 +462,86 @@ func removeStagedPrompt(path string) {
 	_ = os.Remove(path)
 }
 
-// fileHandoffPrompt is the short inline prompt sent when the request is staged.
-func fileHandoffPrompt(path string, promptBytes int) string {
-	return fileHandoffPromptFor(path, promptBytes, true)
+// agy's read_file returns at most this many lines, or this many bytes of the range rendered as "N: line".
+const (
+	agyReadMaxLines = 800
+	agyReadMaxBytes = 46080
+)
+
+type readChunk struct{ start, end, offset int }
+
+// stagedReadChunks splits text into read_file ranges that each fit one call, so agy can read the
+// whole file in one round of parallel calls. A line too long for one call is read by ByteOffset.
+func stagedReadChunks(text string) []readChunk {
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	var chunks []readChunk
+	start, size := 1, 0
+	for i, line := range lines {
+		n := i + 1
+		rendered := len(strconv.Itoa(n)) + 2 + len(line) + 1
+		if size > 0 && (size+rendered > agyReadMaxBytes || n-start >= agyReadMaxLines) {
+			chunks = append(chunks, readChunk{start, n - 1, 0})
+			start, size = n, 0
+		}
+		if rendered > agyReadMaxBytes {
+			for off := 0; off < rendered-1; off += agyReadMaxBytes {
+				chunks = append(chunks, readChunk{n, n, off})
+			}
+			start = n + 1
+			continue
+		}
+		size += rendered
+	}
+	if size > 0 {
+		chunks = append(chunks, readChunk{start, len(lines), 0})
+	}
+	return chunks
 }
 
-func fileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
+// maxReadPlanCalls keeps the listed plan far below agy's inline prompt limit; it covers about 2.9 MB.
+const maxReadPlanCalls = 64
+
+// writeReadPlan lists every read_file call needed for the staged file and asks for all of them at once.
+func writeReadPlan(b *strings.Builder, path, text string, mediaPaths []string) {
+	writeReadPlanWithMedia(b, path, text, mediaPaths)
+	if len(mediaPaths) > 0 {
+		writeAttachmentPaths(b, "Allowed attachment paths (and no others):", mediaPaths)
+	}
+}
+
+func writeHandoffRestriction(b *strings.Builder, mediaPaths []string) {
+	if len(mediaPaths) > 0 {
+		b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading the request file and those listed attachments.\n")
+	} else {
+		b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	}
+}
+
+func writeReadPlanWithMedia(b *strings.Builder, path, text string, mediaPaths []string) {
+	instruction := "Do not read any other file.\n"
+	if len(mediaPaths) > 0 {
+		instruction = "After reading the request, read only the attachments listed below as needed. Do not read any other files.\n"
+	}
+	chunks := stagedReadChunks(text)
+	if len(chunks) > maxReadPlanCalls {
+		b.WriteString("Read the request file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. " + instruction)
+		return
+	}
+	b.WriteString("Read the request file in full before answering with the read_file calls below. Issue ALL of them together, in parallel, in your first response. If a read still reports a partial read, continue it with the ByteOffset it names. " + instruction)
+	for _, c := range chunks {
+		fmt.Fprintf(b, "- read_file Path=%s StartLine=%d EndLine=%d", path, c.start, c.end)
+		if c.offset > 0 {
+			fmt.Fprintf(b, " ByteOffset=%d", c.offset)
+		}
+		b.WriteByte('\n')
+	}
+}
+
+// fileHandoffPromptFor is the short inline prompt sent when the request is staged.
+func fileHandoffPromptFor(path, staged string, hasTools bool, mediaPaths ...string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", promptBytes, path)
-	b.WriteString("Read exactly that one file in full before answering: use your file-reading tool with offset/limit and keep reading until you have consumed every line. Do not read any other file.\n")
+	fmt.Fprintf(&b, "READ THIS FIRST: this turn's complete client request (%d bytes) is stored in the file %s .\n", len(staged), path)
+	writeReadPlan(&b, path, staged, mediaPaths)
 	if hasTools {
 		b.WriteString("The file begins with a [SYSTEM INSTRUCTION: CLIENT-SIDE TOOL CALLING] block that defines the client's tools, followed by the conversation transcript and the latest user request.\n")
 		b.WriteString("Follow those instructions exactly: answer the latest user request, and when a client tool call is required reply ONLY with the <function_calls> block described there.\n")
@@ -325,75 +549,48 @@ func fileHandoffPromptFor(path string, promptBytes int, hasTools bool) string {
 		b.WriteString("The file contains the system/developer instructions, the conversation transcript, and the latest user request.\n")
 		b.WriteString("Follow those instructions and answer the latest user request directly without leaving the reply empty.\n")
 	}
-	b.WriteString("Do not modify files, run local commands, or inspect the machine beyond reading that file.\n")
+	writeHandoffRestriction(&b, mediaPaths)
 	return b.String()
 }
 
-func stageImage(dataURLOrPath string, workdir string) (string, error) {
-	dataURLOrPath = strings.TrimSpace(dataURLOrPath)
-	if dataURLOrPath == "" {
-		return "", fmt.Errorf("empty image URL or path")
-	}
-
-	if strings.HasPrefix(dataURLOrPath, "file://") {
-		return strings.TrimPrefix(dataURLOrPath, "file://"), nil
-	}
-	if filepath.IsAbs(dataURLOrPath) {
-		if _, err := os.Stat(dataURLOrPath); err == nil {
-			return dataURLOrPath, nil
+func writeAttachmentPaths(b *strings.Builder, heading string, paths []string) {
+	b.WriteString(heading + "\n")
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		if !seen[path] {
+			fmt.Fprintf(b, "- %q\n", path)
+			seen[path] = true
 		}
 	}
-
-	if strings.HasPrefix(dataURLOrPath, "data:image/") {
-		commaIdx := strings.IndexByte(dataURLOrPath, ',')
-		if commaIdx < 0 {
-			return "", fmt.Errorf("invalid data URL: missing comma")
-		}
-		header := dataURLOrPath[:commaIdx]
-		encodedData := dataURLOrPath[commaIdx+1:]
-
-		subtype := "png"
-		if strings.Contains(header, "image/jpeg") || strings.Contains(header, "image/jpg") {
-			subtype = "jpg"
-		} else if strings.Contains(header, "image/webp") {
-			subtype = "webp"
-		} else if strings.Contains(header, "image/gif") {
-			subtype = "gif"
-		}
-
-		rawBytes, err := base64.StdEncoding.DecodeString(encodedData)
-		if err != nil {
-			return "", fmt.Errorf("failed to decode base64 image: %w", err)
-		}
-
-		cacheDir := filepath.Join(os.TempDir(), "cliproxy_images")
-		if workdir != "" {
-			cacheDir = filepath.Join(workdir, ".cliproxy_cache", "images")
-		}
-		if err := os.MkdirAll(cacheDir, 0700); err != nil {
-			return "", fmt.Errorf("failed to create image cache directory: %w", err)
-		}
-
-		hash := sha256.Sum256(rawBytes)
-		filename := fmt.Sprintf("img_%s.%s", hex.EncodeToString(hash[:8]), subtype)
-		targetPath := filepath.Join(cacheDir, filename)
-
-		if _, err := os.Stat(targetPath); os.IsNotExist(err) {
-			if err := os.WriteFile(targetPath, rawBytes, 0600); err != nil {
-				return "", fmt.Errorf("failed to write cached image: %w", err)
-			}
-		}
-		return targetPath, nil
-	}
-
-	return dataURLOrPath, nil
 }
 
-func messageContentText(raw json.RawMessage, workdir string) (string, error) {
-	return messageContent(raw, workdir, nil)
+func stagePrintImage(ref, workdir string) (string, error) {
+	var data []byte
+	var mimeType string
+	var err error
+	switch {
+	case strings.HasPrefix(ref, "data:image/"):
+		data, mimeType, err = decodeMediaRef(ref, "image/png")
+	case strings.HasPrefix(ref, "https://"):
+		data, mimeType, err = fetchRemoteAttachment(ref, acpImageMaxBytes)
+		if err == nil && !strings.HasPrefix(mimeType, "image/") {
+			mimeType = http.DetectContentType(data)
+		}
+	default:
+		return "", fmt.Errorf("only image data URLs and HTTPS image URLs are accepted")
+	}
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(mimeType, "image/") || len(data) == 0 || len(data) > acpImageMaxBytes {
+		return "", fmt.Errorf("invalid image attachment type or size")
+	}
+	return stageMedia(data, mimeType, "", workdir, nil)
 }
 
-func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromptBlock) (string, error) {
+// Preview renders without staging. Execution replays inline images from history
+// but never fetches historical URLs or reloads other historical media.
+func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromptBlock, mediaRefs *[]string, currentTurn bool) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", nil
 	}
@@ -433,7 +630,11 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 				imgURL = strURL
 			}
 
-			if imgURL != "" {
+			if imgURL = strings.TrimSpace(imgURL); imgURL != "" {
+				if !currentTurn && !strings.HasPrefix(imgURL, "data:") {
+					parts = append(parts, "[Earlier image not reloaded]")
+					continue
+				}
 				if attachments != nil {
 					imgBlock, err := acpImageBlock(imgURL)
 					if err != nil {
@@ -444,14 +645,43 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 					parts = append(parts, "[Attached image]")
 					continue
 				}
-				stagedPath, err := stageImage(imgURL, workdir)
-				if err != nil {
-					return "", fmt.Errorf("staging image: %w", err)
+				if mediaRefs == nil {
+					parts = append(parts, "[Attached image]")
+					continue
 				}
+				stagedPath, err := stagePrintImage(imgURL, workdir)
+				if err != nil {
+					parts = append(parts, "[Attachment unavailable]")
+					continue
+				}
+				*mediaRefs = append(*mediaRefs, stagedPath)
 				parts = append(parts, fmt.Sprintf("[Attached image: %s (inspect this image file to answer the request)]", stagedPath))
 			}
 		case "input_audio", "video_url", "input_video", "file", "input_file":
+			earlier := "[Earlier " + mediaKindLabel(kind) + " attachment not reloaded]"
+			// ACP replays inline (base64/data URL) history attachments, as it does for
+			// data images: a fresh session needs them and they cost no download. Remote
+			// refs and print mode skip history so old URLs are not fetched every turn.
+			if !currentTurn && (attachments == nil || !inlineMediaBlock(block)) {
+				parts = append(parts, earlier)
+				continue
+			}
 			if attachments == nil {
+				if mediaRefs == nil {
+					continue
+				}
+				mention, label, err := acpPrintMediaMention(block, workdir, mediaRefs)
+				if errors.Is(err, errMissingMediaData) && (kind == "file" || kind == "input_file") {
+					continue // Unresolvable file IDs were historically ignored in print mode.
+				}
+				if err != nil {
+					// Print historically ignored these blocks. Keep text and usable
+					// attachments even if a reference (including history) is unavailable.
+					// Do not include the underlying error or a potentially signed URL.
+					parts = append(parts, "[Attachment unavailable]")
+					continue
+				}
+				parts = append(parts, fmt.Sprintf("[Attached %s]\n%s", label, mention))
 				continue
 			}
 			requestKeep := map[string]bool{}
@@ -459,6 +689,14 @@ func messageContent(raw json.RawMessage, workdir string, attachments *[]acpPromp
 				requestKeep[p] = true
 			}
 			link, label, err := acpMediaBlock(block, workdir, requestKeep)
+			if errors.Is(err, errMissingMediaData) && (kind == "file" || kind == "input_file") {
+				continue // File IDs cannot be resolved by the plugin.
+			}
+			if err != nil && !currentTurn {
+				// A bad attachment from an earlier turn must not fail every later turn.
+				parts = append(parts, earlier)
+				continue
+			}
 			if err != nil {
 				releaseAndClearAttachments(attachments)
 				return "", err
@@ -607,17 +845,221 @@ func resolveToolName(name string, declared []string) string {
 	return trimmed
 }
 
-// ponytail: a value containing "</parameter>" is cut there; a CDATA-style escape if models ever need it.
+// Both streaming and final parsing use these exact opening markers.
+var toolCallWrappers = [...]struct{ open, close string }{
+	{"<function_calls>", "</function_calls>"},
+	{"```tool_calls\n", "\n```"},
+	{"```tool_calls\r\n", "\n```"},
+}
+
 var (
-	invokePattern    = regexp.MustCompile(`^(?s)\s*<invoke name="([^"]+)"[^>]*>((?:\s*<parameter name="[^"]+">.*?</parameter>)*)\s*</invoke>`)
-	parameterPattern = regexp.MustCompile(`(?s)<parameter name="([^"]+)">(.*?)</parameter>`)
+	invokePattern             = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
+	parameterPattern          = regexp.MustCompile(`^<parameter name="([^"<>]+)">`)
+	shorthandParameterPattern = regexp.MustCompile(`^<([A-Za-z_][A-Za-z0-9_-]*)"?\s*>`)
 )
 
-// parseToolCalls reads the model's tool calls. The <invoke> form carries values verbatim, so
-// commands and regexes need no JSON escaping.
+// parseToolCalls accepts only a complete leading wrapper, and validates the whole
+// block before returning any calls.
 func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall, bool) {
+	calls, _ := parseToolCallsWithReason(response, tools, toolNamesFromSpecs(tools))
+	return calls, len(calls) > 0
+}
+
+type toolCallRejection struct {
+	Reason   string
+	Tool     string
+	Param    string
+	Expected string
+}
+
+func formatParameterKinds(kinds parameterKinds) string {
+	var parts []string
+	if kinds&parameterObject != 0 {
+		parts = append(parts, "JSON object")
+	}
+	if kinds&parameterArray != 0 {
+		parts = append(parts, "JSON array")
+	}
+	if kinds&parameterOther != 0 {
+		parts = append(parts, "JSON number/boolean/null")
+	}
+	if kinds&parameterString != 0 {
+		parts = append(parts, "string")
+	}
+	return strings.Join(parts, " or ")
+}
+
+func parseToolCallsWithReason(response string, tools []json.RawMessage, names []string) ([]openAIToolCall, string) {
+	calls, rej := parseToolCallsWithDetail(response, tools, names)
+	return calls, rej.Reason
+}
+
+var (
+	trailingToolWaitBanner = regexp.MustCompile(`(?i)^-{3,}\s+(?:(?:turn\s+ended|stopping(?:\s+here)?|paused)\s+)?(?:waiting\s+for\s+(?:the\s+)?(?:client\s+)?tool(?:\s+call(?:s|\(s\))?)?\s+(?:result|results|output|outputs|response|responses|execution)|end\s+of\s+turn|turn\s+ended|stopping(?:\s+here)?)\s+-{3,}$`)
+	trailingToolWaitNote   = regexp.MustCompile(`(?i)^(?:the\s+client(?:\s+application)?\s+will\s+(?:run|execute)\s+(?:the\s+)?(?:tool|tool\s+call(?:s|\(s\))?|them)\b.*|stopping(?:\s+here)?\.?|waiting\s+for\s+(?:the\s+)?(?:client\s+)?tool(?:\s+call(?:s|\(s\))?)?\s+(?:result|results|output|outputs|response|responses|execution)\.?|end\s+of\s+turn\.?)$`)
+)
+
+func isTrailingToolDividerLine(trimmed string) bool {
+	if len(trimmed) < 3 {
+		return false
+	}
+	ch := trimmed[0]
+	if ch != '-' && ch != '*' && ch != '_' && ch != '=' {
+		return false
+	}
+	for i := 1; i < len(trimmed); i++ {
+		if trimmed[i] != ch {
+			return false
+		}
+	}
+	return true
+}
+
+func matchWrapperClose(rest string, lastInvokeEnd, afterWS int, closeTag string) (int, bool) {
+	if strings.HasPrefix(closeTag, "\n") {
+		if afterWS > lastInvokeEnd && rest[afterWS-1] == '\n' && strings.HasPrefix(rest[afterWS:], closeTag[1:]) {
+			return afterWS - 1, true
+		}
+		return 0, false
+	}
+	if strings.HasPrefix(rest[afterWS:], closeTag) {
+		return afterWS, true
+	}
+	return 0, false
+}
+
+func splitToolCallWrapperBody(rest, closeTag string, tools []json.RawMessage, fixes *[]parameterFix) (string, []openAIToolCall, bool) {
+	calls, body, _ := parseWrapperInvokes(rest, closeTag, tools, toolNamesFromSpecs(tools), fixes, nil)
+	return body, calls, len(calls) > 0
+}
+
+func parseToolCallsWithDetail(response string, tools []json.RawMessage, names []string) ([]openAIToolCall, toolCallRejection) {
+	if len(names) == 0 {
+		return nil, toolCallRejection{}
+	}
+	text := strings.TrimSpace(response)
+	for _, wrapper := range toolCallWrappers {
+		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
+			var rej toolCallRejection
+			calls, _, reason := parseWrapperInvokes(rest, wrapper.close, tools, names, nil, &rej)
+			rej.Reason = reason
+			return calls, rej
+		}
+	}
+	return nil, toolCallRejection{}
+}
+
+// A model can continue a valid call with a simulated bridge transcript. Match
+// only the start of the suffix, never markers in arguments or explanatory prose.
+var (
+	simulatedTurnHeader          = regexp.MustCompile(`^--- message(?: [0-9]+)? role=(?:tool|user)(?:[ \t]+(?:name|tool_call_id)=[^\s]+)* ---`)
+	truncatedSimulatedTurnHeader = regexp.MustCompile(`^--- message(?: [0-9]+)?(?:[ \t]*\z|[ \t]+r(?:o(?:l(?:e(?:=(?:t(?:o(?:o(?:l)?)?)?|u(?:s(?:e(?:r)?)?)?)?)?)?)?)?[ \t]*\z|[ \t]+role=(?:tool|user)(?:[ \t]+[^\n]*)?(?:\r?\n|\z))`)
+)
+
+func simulatedToolTurn(suffix string) bool {
+	suffix = strings.TrimSpace(suffix)
+	// Skip leading wait banners (and any boilerplate wait notes after one)
+	// before checking for a simulated bridge turn header.
+	sawBanner := false
+	for {
+		first, rest, ok := strings.Cut(suffix, "\n")
+		if !ok {
+			break
+		}
+		trimmed := strings.TrimSpace(first)
+		if trimmed == "" || isTrailingToolDividerLine(trimmed) {
+			suffix = strings.TrimSpace(rest)
+			continue
+		}
+		if trailingToolWaitBanner.MatchString(trimmed) {
+			sawBanner = true
+			suffix = strings.TrimSpace(rest)
+			continue
+		}
+		if sawBanner && trailingToolWaitNote.MatchString(trimmed) {
+			suffix = strings.TrimSpace(rest)
+			continue
+		}
+		break
+	}
+	// Some models emit a localized speaker label before the request envelope.
+	if label, rest, ok := strings.Cut(suffix, "\n"); ok && (strings.TrimSpace(label) == "ユーザー" || strings.EqualFold(strings.TrimSpace(label), "user")) && strings.HasPrefix(strings.TrimSpace(rest), "<USER_REQUEST>") {
+		suffix = strings.TrimSpace(rest)
+	}
+	if rest, ok := strings.CutPrefix(suffix, "<USER_REQUEST>"); ok {
+		suffix = strings.TrimSpace(rest)
+	}
+	return simulatedTurnHeader.MatchString(suffix) || truncatedSimulatedTurnHeader.MatchString(suffix) || strings.HasPrefix(suffix, "[The client-side tools listed earlier in this conversation are still available.")
+}
+
+// decodeToolReply separates rejected tool attempts from ordinary text without
+// exposing arguments in either logs or the client error.
+func decodeToolReply(response string, tools []json.RawMessage) ([]openAIToolCall, bool, error) {
+	return decodeToolReplyReason(response, tools, nil)
+}
+
+func decodeToolReplyReason(response string, tools []json.RawMessage, rejection *string) ([]openAIToolCall, bool, error) {
+	var detail toolCallRejection
+	calls, ok, err := decodeToolReplyDetail(response, tools, &detail)
+	if err != nil && rejection != nil {
+		*rejection = detail.Reason
+	}
+	return calls, ok, err
+}
+
+func decodeToolReplyDetail(response string, tools []json.RawMessage, rejection *toolCallRejection) ([]openAIToolCall, bool, error) {
 	names := toolNamesFromSpecs(tools)
-	types := map[string]map[string]json.RawMessage{}
+	calls, detail := parseToolCallsWithDetail(response, tools, names)
+	if len(calls) > 0 || len(names) == 0 {
+		return calls, len(calls) > 0, nil
+	}
+	text := strings.TrimSpace(response)
+	for _, wrapper := range toolCallWrappers {
+		if body, leading := strings.CutPrefix(text, wrapper.open); leading {
+			body = strings.TrimSpace(body)
+			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
+				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {
+				if rejection != nil {
+					*rejection = detail
+				}
+				switch {
+				case detail.Tool != "" && detail.Param != "":
+					log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s tool=%s param=%s)", detail.Reason, detail.Tool, detail.Param)
+				case detail.Tool != "":
+					log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s tool=%s)", detail.Reason, detail.Tool)
+				default:
+					log.Printf("cliproxy-antigravity: rejected malformed client tool call (reason=%s)", detail.Reason)
+				}
+				return nil, false, pError("invalid_tool_call", "The model returned an invalid client tool call. No tool call was sent. Try the request again.", http.StatusBadGateway)
+			}
+			break
+		}
+	}
+	return nil, false, nil
+}
+
+// nextToolDelimiter caches one absolute match (or EOF) per delimiter. Value
+// offsets only advance, so each delimiter searches disjoint spans of text even
+// when a recovered parameter leaves a cached match for a later call.
+func nextToolDelimiter(text, delimiter string, start int, cursor *int) int {
+	if *cursor < start {
+		if i := strings.Index(text[start:], delimiter); i >= 0 {
+			*cursor = start + i
+		} else {
+			*cursor = len(text)
+		}
+	}
+	return *cursor
+}
+
+func parseWrapperInvokes(rest, closeTag string, tools []json.RawMessage, names []string, fixes *[]parameterFix, detail *toolCallRejection) ([]openAIToolCall, string, string) {
+	fail := func(reason, toolName, paramName, expected string) ([]openAIToolCall, string, string) {
+		if detail != nil {
+			*detail = toolCallRejection{Reason: reason, Tool: toolName, Param: paramName, Expected: expected}
+		}
+		return nil, "", reason
+	}
+	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
 		var tool struct {
 			Function struct {
@@ -626,47 +1068,269 @@ func parseToolCalls(response string, tools []json.RawMessage) ([]openAIToolCall,
 			}
 		}
 		_ = json.Unmarshal(raw, &tool)
-		types[tool.Function.Name] = tool.Function.Parameters.Properties
+		propertiesByTool[tool.Function.Name] = tool.Function.Parameters.Properties
 	}
-	// Calls must open the reply or follow the wrapper, and only back-to-back blocks count, so
-	// examples quoted in prose stay text. The ```tool_calls fence is the earlier wrapper.
-	body := strings.TrimSpace(response)
-	for _, wrapper := range []string{"<function_calls>", "```tool_calls"} {
-		if _, after, ok := strings.Cut(body, wrapper); ok && !strings.HasPrefix(body, "<invoke") {
-			body = after
+	// Keep body a suffix of text so its length gives its absolute offset.
+	text := rest
+	if closeTag == "" {
+		text = strings.TrimSpace(text)
+	}
+	body := strings.TrimLeftFunc(text, unicode.IsSpace)
+	nextParamClose, nextParamOpen, nextInvokeClose := -1, -1, -1
+	var calls []openAIToolCall
+	lastInvokeEnd := 0
+	for {
+		afterWS := len(text) - len(body)
+		if closeTag != "" {
+			if closePos, ok := matchWrapperClose(text, lastInvokeEnd, afterWS, closeTag); ok {
+				if len(calls) == 0 {
+					return fail("empty_block", "", "", "")
+				}
+				if simulatedToolTurn(text[closePos+len(closeTag):]) {
+					return fail("simulated_tool_turn", "", "", "")
+				}
+				return calls, text[:lastInvokeEnd], ""
+			}
+		} else if body == "" {
 			break
 		}
-	}
-	var calls []openAIToolCall
-	for m := invokePattern.FindStringSubmatch(body); len(tools) > 0 && m != nil; m = invokePattern.FindStringSubmatch(body) {
-		body = body[len(m[0]):]
+		if body == "" {
+			return fail("unclosed_wrapper", "", "", "")
+		}
+		m := invokePattern.FindStringSubmatch(body)
+		if m == nil {
+			return fail("invalid_invoke", "", "", "")
+		}
+		body = strings.TrimLeftFunc(body[len(m[0]):], unicode.IsSpace)
 		name := resolveToolName(m[1], names)
+		if !slices.Contains(names, name) {
+			return fail("unknown_tool", m[1], "", "")
+		}
 		args := map[string]any{}
-		for _, param := range parameterPattern.FindAllStringSubmatch(m[2], -1) {
-			args[param[1]] = param[2]
-			// ponytail: a schema naming "string" anywhere (type, anyOf, nullable) or listing the value as a
-			// string (enum, const) keeps the text as is; a quoted "string" in a description also does.
-			schema := string(types[name][param[1]])
-			if !strings.Contains(schema, `"string"`) && !strings.Contains(schema, `"`+param[2]+`"`) && json.Valid([]byte(param[2])) {
-				args[param[1]] = json.RawMessage(param[2])
+		for !strings.HasPrefix(body, "</invoke>") {
+			shorthand := false
+			param := parameterPattern.FindStringSubmatch(body)
+			if param == nil {
+				if short := shorthandParameterPattern.FindStringSubmatch(body); short != nil {
+					k := short[1]
+					if k != "invoke" && k != "parameter" && k != "function_calls" {
+						if _, declared := propertiesByTool[name][k]; declared {
+							param = short
+							shorthand = true
+						}
+					}
+				}
+			}
+			if param == nil {
+				return fail("invalid_parameter_tag", name, "", "")
+			}
+			key := param[1]
+			schema, declared := propertiesByTool[name][key]
+			if !declared {
+				return fail("undeclared_parameter", name, key, "")
+			}
+			if _, duplicate := args[key]; duplicate {
+				return fail("duplicate_parameter", name, key, "")
+			}
+			valueStart := len(text) - len(body) + len(param[0])
+			paramClose := nextToolDelimiter(text, "</parameter>", valueStart, &nextParamClose)
+			paramOpen := nextToolDelimiter(text, "<parameter ", valueStart, &nextParamOpen)
+			var recovered bool
+			var valueEnd, restStart int
+			if shorthand {
+				invokeClose := nextToolDelimiter(text, "</invoke>", valueStart, &nextInvokeClose)
+				keyCloseTag := "</" + key + ">"
+				closePos, closeLen := len(text), 0
+				if idx := strings.Index(text[valueStart:], keyCloseTag); idx >= 0 {
+					closePos = valueStart + idx
+					closeLen = len(keyCloseTag)
+				}
+				if paramClose < closePos {
+					closePos = paramClose
+					closeLen = len("</parameter>")
+				}
+				if closeLen == 0 || closePos >= invokeClose || closePos >= paramOpen {
+					return fail("missing_parameter_close", name, key, "")
+				}
+				valueEnd = closePos
+				restStart = closePos + closeLen
+			} else {
+				recovered = paramClose == len(text) || paramOpen < paramClose
+				valueEnd, restStart = paramClose, paramClose
+				if recovered {
+					// Use only the first boundary before the explicit close (or EOF).
+					// Do not look for a later boundary if validation fails.
+					invokeClose := nextToolDelimiter(text, "</invoke>", valueStart, &nextInvokeClose)
+					valueEnd = min(paramOpen, invokeClose)
+					if valueEnd >= paramClose {
+						return fail("missing_parameter_close", name, key, "")
+					}
+					restStart = valueEnd
+				} else {
+					restStart += len("</parameter>")
+				}
+			}
+			body = strings.TrimLeftFunc(text[restStart:], unicode.IsSpace)
+			valueText := trimParameterLineBreaks(text[valueStart:valueEnd])
+			args[key] = valueText
+			value := strings.TrimSpace(valueText)
+			kinds := parameterSchemaKinds(schema)
+			var kind parameterKinds
+			if value != "" {
+				kind = parameterJSONKind(value[0])
+			}
+			valid := json.Valid([]byte(value))
+			if fixes != nil && !valid && !recovered && kinds == kind && (kind == parameterArray || kind == parameterObject) {
+				if fixed, ok := escapeJSXSpace(value); ok {
+					start := valueStart + strings.Index(text[valueStart:valueEnd], value)
+					*fixes = append(*fixes, parameterFix{start, start + len(value), fixed})
+					value, valid = fixed, true
+				}
+			}
+			// Infer a missing delimiter only for a complete JSON container
+			// matching a declared container shape. Do not repair free text,
+			// ambiguous schemas, or truncated JSON.
+			if recovered && (!valid || kinds&^parameterContainer != 0 || kinds&kind == 0) {
+				return fail("invalid_unclosed_parameter_value", name, key, formatParameterKinds(kinds))
+			}
+			// When the schema rules out strings, the value must be JSON of
+			// an allowed kind; otherwise the whole batch stays text.
+			if kinds&(parameterString|parameterUnspecified) == 0 && (!valid || kinds&kind == 0) {
+				return fail("invalid_parameter_value", name, key, formatParameterKinds(kinds))
+			}
+			if valid && kind != parameterString && kinds&parameterUnspecified == 0 && kinds&kind != 0 && (kinds&parameterString == 0 || kind&parameterContainer != 0) {
+				args[key] = json.RawMessage(value)
 			}
 		}
+		body = body[len("</invoke>"):]
+		lastInvokeEnd = len(text) - len(body)
+		body = strings.TrimLeftFunc(body, unicode.IsSpace)
 		raw, _ := json.Marshal(args)
 		i := len(calls)
 		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
 	}
-	return calls, len(calls) > 0
+	if len(calls) == 0 {
+		return fail("empty_block", "", "", "")
+	}
+	return calls, text[:lastInvokeEnd], ""
+}
+
+// Trim a single formatting line break at each edge, leaving other whitespace intact.
+func trimParameterLineBreaks(text string) string {
+	if rest, ok := strings.CutPrefix(text, "\r\n"); ok {
+		text = rest
+	} else {
+		text = strings.TrimPrefix(text, "\n")
+	}
+	if rest, ok := strings.CutSuffix(text, "\r\n"); ok {
+		return rest
+	}
+	return strings.TrimSuffix(text, "\n")
+}
+
+type parameterKinds uint8
+
+const (
+	parameterString parameterKinds = 1 << iota
+	parameterObject
+	parameterArray
+	parameterOther // non-string scalar
+	parameterUnspecified
+	parameterContainer = parameterObject | parameterArray
+)
+
+func parameterJSONKind(first byte) parameterKinds {
+	switch first {
+	case '"':
+		return parameterString
+	case '{':
+		return parameterObject
+	case '[':
+		return parameterArray
+	default:
+		return parameterOther
+	}
+}
+
+// parameterSchemaKinds looks only at top-level shape hints for decoding. It
+// doesn't resolve references or validate required fields, literals, or nested values.
+func parameterSchemaKinds(raw json.RawMessage) parameterKinds {
+	var s struct {
+		Type                any
+		Enum                []json.RawMessage
+		Const               json.RawMessage
+		AnyOf, OneOf, AllOf []json.RawMessage
+	}
+	if json.Unmarshal(raw, &s) != nil {
+		return parameterUnspecified
+	}
+	var kinds parameterKinds
+	addType := func(name any) {
+		switch name {
+		case "string":
+			kinds |= parameterString
+		case "object":
+			kinds |= parameterObject
+		case "array":
+			kinds |= parameterArray
+		case "number", "integer", "boolean", "null":
+			kinds |= parameterOther
+		default:
+			kinds |= parameterUnspecified
+		}
+	}
+	switch types := s.Type.(type) {
+	case []any:
+		for _, name := range types {
+			addType(name)
+		}
+	case nil:
+	default:
+		addType(types)
+	}
+	// An explicit type remains a constraint even when a subschema
+	// doesn't declare its own type.
+	if kinds == 0 {
+		for _, literal := range append(s.Enum, s.Const) {
+			if len(literal) > 0 {
+				kinds |= parameterJSONKind(literal[0])
+			}
+		}
+		for _, branch := range append(s.AnyOf, s.OneOf...) {
+			kinds |= parameterSchemaKinds(branch)
+		}
+	}
+	if kinds == 0 {
+		kinds = parameterUnspecified
+	}
+	// Unlike a union, every allOf branch applies. A branch without a
+	// known kind doesn't narrow the other branches' type constraints.
+	for _, branch := range s.AllOf {
+		required := parameterSchemaKinds(branch)
+		if required&parameterUnspecified != 0 {
+			continue
+		}
+		if kinds&parameterUnspecified != 0 {
+			kinds = required
+		} else {
+			kinds &= required
+		}
+	}
+	if kinds == 0 {
+		return parameterUnspecified
+	}
+	return kinds
 }
 
 // emptyResponseError marks a turn where agy finished successfully without any
-// assistant text. The CLI usually spent that turn running its own built-in
-// tools, so the bridge has nothing to forward and an empty completion would make
-// clients retry the identical request in a loop. Retryable: a fresh attempt, or
+// assistant text or client tool call, often because it spent the turn running
+// its own built-in tools. An empty completion would make clients retry the
+// identical request in a loop. Retryable: a fresh attempt, or
 // a fallback model, can still answer.
 func emptyResponseError() error {
 	return pRetryableError(
 		"empty_assistant_response",
-		"agy returned no assistant text: it likely executed its own tools instead of answering. Retry the request or switch models.",
+		"agy returned no assistant text or client tool call; it may have run its own tools instead of answering. Retry the request or switch models.",
 		http.StatusBadGateway,
 	)
 }
@@ -675,6 +1339,55 @@ func emptyResponseErrorForStaged(stagedBytes int) error {
 	return pRetryableError(
 		"empty_assistant_response",
 		fmt.Sprintf("agy returned no assistant text after staging a %d-byte prompt: agy may have blocked reading the staged temp file (requires agy >= 1.5.14 auto mode or dangerously_skip_permissions: true without sandbox blocking temp reads); you can also set max_prompt_action: error or max_prompt_bytes: 0", stagedBytes),
+		http.StatusBadGateway,
+	)
+}
+
+// emptyPrintResponseError explains an empty print-mode turn. agy cancels the
+// turn on the first soft-denied native tool call, so whenever it reports one,
+// that tool is the cause and is named instead of guessing at the staged read.
+func emptyPrintResponseError(stagedBytes int, denied []agyDeniedAction, denyEnabled bool) error {
+	var names []string
+	readDenied, covered := false, false
+	for _, action := range denied {
+		name := strings.TrimSpace(action.DisplayName)
+		kind := strings.TrimSpace(action.Action)
+		if kind == "read_file" || strings.EqualFold(name, "read") {
+			readDenied = true
+		}
+		if coveredByNativeToolDeny(kind) {
+			covered = true
+		}
+		switch {
+		case name != "" && kind != "" && !strings.EqualFold(name, kind):
+			name += " (" + kind + ")"
+		case name == "":
+			name = kind
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		if stagedBytes > 0 {
+			return emptyResponseErrorForStaged(stagedBytes)
+		}
+		return emptyResponseError()
+	}
+	staged := ""
+	if stagedBytes > 0 {
+		staged = fmt.Sprintf(" after staging a %d-byte prompt", stagedBytes)
+	}
+	advice := "Retry the request or use mode: acp"
+	if covered && !denyEnabled {
+		advice = "Retry the request, use mode: acp, or set deny_native_tools: true so the model gets a tool error and can recover (it replaces the deny rules in agy's settings.json for each print run)"
+	}
+	if readDenied && stagedBytes > 0 {
+		advice += "; if the denied read was the staged prompt file, allow read_file for the staging directory (agy >= 1.5.14 auto mode allows it) or set max_prompt_action: error or max_prompt_bytes: 0"
+	}
+	return pRetryableError(
+		"empty_assistant_response",
+		fmt.Sprintf("agy returned no assistant text%s: print mode soft-denied the native tool call %s and cancelled the turn. %s", staged, strings.Join(names, ", "), advice),
 		http.StatusBadGateway,
 	)
 }
@@ -744,7 +1457,10 @@ func estimateTokens(text string) int {
 
 func makeChatCompletion(requestedModel string, tools []json.RawMessage, result agyResult) ([]byte, error) {
 	model := displayModel(requestedModel)
-	toolCalls, isToolCall := parseToolCalls(result.Response, tools)
+	toolCalls, isToolCall, err := decodeToolReply(result.Response, tools)
+	if err != nil {
+		return nil, err
+	}
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, emptyResponseError()
 	}
@@ -870,6 +1586,10 @@ type chatStream struct {
 	keepaliveErr   error
 	keepaliveOnce  sync.Once
 	keepaliveWG    sync.WaitGroup
+
+	output           executorOutput
+	search           *searchTurn
+	pendingToolCalls []openAIToolCall
 }
 
 func newChatStream(req rpcExecutorRequest, conversationID string) *chatStream {
@@ -882,10 +1602,19 @@ func newChatStream(req rpcExecutorRequest, conversationID string) *chatStream {
 		conversationID: conversationID,
 		// The OpenAI HTTP handlers frame plain JSON chunks and send [DONE].
 		// Other entrypoints may translate these chunks as SSE, so keep that framing.
-		rawChunks:   path == "/v1/chat/completions" || path == "/v1/completions",
+		// Gemini output goes out as bare JSON objects: the host frames them for the client.
+		rawChunks:   geminiOutput(req) || path == "/v1/chat/completions" || path == "/v1/completions",
 		emitChunk:   chatStreamEmitChunk,
 		closeStream: chatStreamClose,
+		output:      outputFor(req),
 	}
+}
+
+// reportSearch makes the finish chunk carry the turn's groundingMetadata.
+func (s *chatStream) reportSearch(turn *searchTurn) {
+	s.mu.Lock()
+	s.search = turn
+	s.mu.Unlock()
 }
 
 func (s *chatStream) setConversationID(conversationID string) {
@@ -901,9 +1630,9 @@ func (s *chatStream) hasSent() bool {
 }
 
 func (s *chatStream) sendLocked(delta map[string]any, finishReason *string, usage map[string]any) error {
-	chunk := makeChatChunk(s.completionID, s.created, s.model, delta, finishReason, usage, s.conversationID)
-	if !s.rawChunks {
-		chunk = append(append([]byte("data: "), chunk...), '\n', '\n')
+	chunk, ok := s.output.streamChunk(s, delta, finishReason, usage)
+	if !ok {
+		return nil
 	}
 	return s.emitChunk(s.streamID, chunk)
 }

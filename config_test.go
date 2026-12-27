@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestParsePluginConfig(t *testing.T) {
@@ -128,6 +129,42 @@ enforce_limits: null
 	}
 }
 
+func TestParsePluginConfigAutoDisableTOS(t *testing.T) {
+	cfg, err := parsePluginConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoDisableTOS {
+		t.Fatal("auto_disable_tos should default to false")
+	}
+	if cfg.AutoDisableInvalidLicense {
+		t.Fatal("auto_disable_invalid_license must default to false")
+	}
+	cfg, err = parsePluginConfig([]byte("auto_disable_tos: false\nauto_disable_invalid_license: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AutoDisableTOS || !cfg.AutoDisableInvalidLicense {
+		t.Fatal("ToS and invalid-license policies must be independently configurable")
+	}
+	if _, err := parsePluginConfig([]byte("auto_disable_invalid_license: sometimes\n")); err == nil {
+		t.Fatal("invalid license setting must reject non-boolean values")
+	}
+	if cfg.ModelAPIMaxRetries != 0 {
+		t.Fatalf("model_api_max_retries should default to 0, got %d", cfg.ModelAPIMaxRetries)
+	}
+	cfg, err = parsePluginConfig([]byte("model_api_max_retries: 3\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelAPIMaxRetries != 3 {
+		t.Fatalf("model_api_max_retries = %d, want 3", cfg.ModelAPIMaxRetries)
+	}
+	if _, err = parsePluginConfig([]byte("model_api_max_retries: -1\n")); err == nil {
+		t.Fatal("negative model_api_max_retries should be rejected")
+	}
+}
+
 func TestExpandHome(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -241,12 +278,110 @@ stream_keepalive_interval: 15s
 		"max_prompt_bytes: -1\n",
 		"max_prompt_bytes: 1024\n",
 		"max_prompt_action: drop\n",
-		"stream_keepalive_interval: 10s\n",
+		"stream_keepalive_interval: 1s\n",
 		"stream_keepalive_interval: -5s\n",
 		"stream_keepalive_interval: nope\n",
+		"acp_defer_stream_start: nope\n",
+		"strip_client_metadata: not-a-bool\n",
 	} {
 		if _, err := parsePluginConfig([]byte(bad)); err == nil {
 			t.Fatalf("expected error for config %q", bad)
 		}
+	}
+
+	deferred, err := parsePluginConfig([]byte("acp_defer_stream_start: true\n"))
+	if err != nil || !deferred.ACPDeferStreamStart || def.ACPDeferStreamStart {
+		t.Fatalf("expected opt-in ACP deferred stream start, got %+v, err=%v", deferred, err)
+	}
+	stripped, err := parsePluginConfig([]byte("strip_client_metadata: true\n"))
+	if err != nil || !stripped.StripClientMetadata {
+		t.Fatalf("expected strip_client_metadata: true to parse, got cfg=%+v err=%v", stripped, err)
+	}
+	if defaultConfig().StripClientMetadata {
+		t.Fatal("strip_client_metadata must default to false")
+	}
+}
+
+func TestACPSettingsChangedIncludesRetryBudget(t *testing.T) {
+	base := defaultConfig()
+	changed := base
+	changed.ModelAPIMaxRetries = base.ModelAPIMaxRetries + 1
+	if !acpSettingsChanged(base, changed) {
+		t.Fatal("expected ModelAPIMaxRetries change to retire resident agy processes")
+	}
+	if acpSettingsChanged(base, base) {
+		t.Fatal("identical config must not be reported as changed")
+	}
+}
+
+func TestParsePluginConfigACPMaxWorkers(t *testing.T) {
+	cfg, err := parsePluginConfig([]byte("acp_max_workers: 5\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ACPMaxWorkers != 5 {
+		t.Fatalf("ACPMaxWorkers = %d, want 5", cfg.ACPMaxWorkers)
+	}
+	unlimited, err := parsePluginConfig([]byte("acp_max_workers: 0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unlimited.ACPMaxWorkers != 0 {
+		t.Fatalf("ACPMaxWorkers = %d, want 0", unlimited.ACPMaxWorkers)
+	}
+	for _, bad := range []string{"acp_max_workers: -1\n", "acp_max_workers: many\n"} {
+		if _, err := parsePluginConfig([]byte(bad)); err == nil {
+			t.Fatalf("expected error for config %q", bad)
+		}
+	}
+}
+
+func TestACPMaxWorkersDoesNotRetireResidents(t *testing.T) {
+	base := defaultConfig()
+	changed := base
+	changed.ACPMaxWorkers = 5
+	if acpSettingsChanged(base, changed) {
+		t.Fatal("changing acp_max_workers must apply lazily, not retire workers")
+	}
+}
+
+func TestParseACPSessionSettings(t *testing.T) {
+	cfg, err := parsePluginConfig([]byte("acp_session_idle_ttl: 12h\nacp_oneshot_session_ttl: 2m\nacp_session_cache_size: 512\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ACPSessionIdleTTL != 12*time.Hour || cfg.ACPOneShotSessionTTL != 2*time.Minute || cfg.ACPSessionCacheSize != 512 {
+		t.Fatalf("parsed %v %v %d", cfg.ACPSessionIdleTTL, cfg.ACPOneShotSessionTTL, cfg.ACPSessionCacheSize)
+	}
+	def := defaultConfig()
+	if def.ACPSessionIdleTTL != 30*time.Minute || def.ACPOneShotSessionTTL != 30*time.Minute || def.ACPSessionCacheSize != 256 {
+		t.Fatalf("defaults changed: %v %v %d", def.ACPSessionIdleTTL, def.ACPOneShotSessionTTL, def.ACPSessionCacheSize)
+	}
+	for _, bad := range []string{"acp_session_idle_ttl: 1s", "acp_session_idle_ttl: 200h", "acp_oneshot_session_ttl: soon", "acp_session_cache_size: 3", "acp_session_cache_size: 20000"} {
+		if _, err := parsePluginConfig([]byte(bad + "\n")); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+}
+
+func TestParseMaxPromptActionTrim(t *testing.T) {
+	cfg, err := parsePluginConfig([]byte("max_prompt_action: trim\n"))
+	if err != nil || cfg.MaxPromptAction != promptActionTrim {
+		t.Fatalf("trim not accepted: %v %q", err, cfg.MaxPromptAction)
+	}
+	if _, err := parsePluginConfig([]byte("max_prompt_action: shorten\n")); err == nil {
+		t.Fatal("unknown action accepted")
+	}
+}
+
+func TestACPSettingsChangedRetryOverridePresence(t *testing.T) {
+	inherit := defaultConfig()
+	explicitZero := inherit
+	explicitZero.ModelAPIMaxRetriesSet = true
+	if !acpSettingsChanged(inherit, explicitZero) {
+		t.Fatal("omitted -> model_api_max_retries: 0 must retire resident workers")
+	}
+	if !acpSettingsChanged(explicitZero, inherit) {
+		t.Fatal("model_api_max_retries: 0 -> omitted must retire resident workers")
 	}
 }

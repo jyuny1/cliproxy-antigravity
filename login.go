@@ -480,14 +480,16 @@ const accountsManagementPath = "/agy/accounts"
 const accountsResourcePath = "/accounts"
 
 type accountReport struct {
-	File      string          `json:"file"`
-	Email     string          `json:"email"`
-	Home      string          `json:"home,omitempty"`
-	Disabled  bool            `json:"disabled"`
-	SignedIn  bool            `json:"signed_in"`
-	FetchedAt string          `json:"fetched_at,omitempty"`
-	Groups    []agyLimitGroup `json:"groups"`
-	Error     string          `json:"error,omitempty"`
+	File            string          `json:"file"`
+	Email           string          `json:"email"`
+	Home            string          `json:"home,omitempty"`
+	Disabled        bool            `json:"disabled"`
+	SignedIn        bool            `json:"signed_in"`
+	FetchedAt       string          `json:"fetched_at,omitempty"`
+	Groups          []agyLimitGroup `json:"groups"`
+	Error           string          `json:"error,omitempty"`
+	Code            string          `json:"code,omitempty"`
+	VerificationURL string          `json:"verification_url,omitempty"`
 }
 
 type accountsReport struct {
@@ -496,7 +498,7 @@ type accountsReport struct {
 	Accounts    []accountReport `json:"accounts"`
 }
 
-func listAccounts(cfg pluginConfig, authDir string, refresh bool) accountsReport {
+func listAccounts(cfg pluginConfig, authDir string, refresh, eager bool) accountsReport {
 	report := accountsReport{Tracking: cfg.LimitsTracking, Accounts: []accountReport{}}
 	report.AccountsDir, _ = accountsDirFor(cfg)
 	entries, _ := os.ReadDir(authDir)
@@ -538,38 +540,66 @@ func listAccounts(cfg pluginConfig, authDir string, refresh bool) accountsReport
 		return report
 	}
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
 	for i := range report.Accounts {
 		acc := &report.Accounts[i]
 		if acc.Error != "" || !acc.SignedIn || acc.Disabled {
 			continue
 		}
+		accCfg, cfgErr := withAccount(cfg, map[string]any{"home": acc.Home})
+		if cfgErr != nil {
+			acc.Error = cfgErr.Error()
+			continue
+		}
+		if !eager {
+			// Never spawn a probe while listing: reuse cached limits only.
+			limits, fetchedAt, err := peekLimits(accCfg)
+			applyAccountLimits(acc, limits, fetchedAt, err)
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			accCfg, _ := withAccount(cfg, map[string]any{"home": acc.Home})
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			if refresh {
 				markAccountLimitsStale(accCfg)
 			}
 			limits, fetchedAt, err := currentLimits(accCfg)
-			if limits != nil {
-				acc.Groups = limits.Groups
-			}
-			if !fetchedAt.IsZero() {
-				acc.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
-			}
-			if err != nil {
-				acc.Error = err.Error()
-			}
+			applyAccountLimits(acc, limits, fetchedAt, err)
 		}()
 	}
 	wg.Wait()
 	return report
 }
 
+// applyAccountLimits copies a limits result onto an account row. Cached and fresh
+// results both map a verification challenge to its code and sign-in link.
+func applyAccountLimits(acc *accountReport, limits *agyLimits, fetchedAt time.Time, err error) {
+	if limits != nil {
+		acc.Groups = limits.Groups
+	}
+	if !fetchedAt.IsZero() {
+		acc.FetchedAt = fetchedAt.UTC().Format(time.RFC3339)
+	}
+	if err == nil {
+		return
+	}
+	acc.Error = err.Error()
+	if isAgyQuotaVerificationError(err) {
+		acc.Code = agyQuotaVerificationCode
+		acc.VerificationURL = agyQuotaVerificationURL(acc.Error)
+		acc.Error = "Verify your account to continue."
+		acc.Groups = []agyLimitGroup{}
+		acc.FetchedAt = ""
+	}
+}
+
 func markAccountLimitsStale(cfg pluginConfig) {
 	c := limitsCacheFor(cfg)
 	c.Lock()
 	c.stale = true
+	c.invalidated = true
 	c.Unlock()
 }
 

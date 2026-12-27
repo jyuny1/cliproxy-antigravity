@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -32,6 +33,7 @@ if [ "$1" != "acp" ]; then
 fi
 echo "$$" >> "$ACP_PID_LOG"
 session_n=0
+failed_reused_prompt=0
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
@@ -51,6 +53,56 @@ while IFS= read -r line; do
     session/prompt)
       printf '%s\n' "$line" >> "$ACP_PROMPT_LOG"
       sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *follow*) fail_reused_prompt=1 ;;
+        *) fail_reused_prompt=0 ;;
+      esac
+      if [ "$ACP_TEST_FAIL_REUSED_PROMPT" = "1" ] && [ "$fail_reused_prompt" = "1" ] && [ "$failed_reused_prompt" = "0" ]; then
+        failed_reused_prompt=1
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"session not found"}}\n' "$id"
+        continue
+      fi
+      if [ -n "$ACP_CANCEL_REASON" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"pending"}}}}\n' "$sid"
+        IFS= read -r cancel || exit 1
+        case "$cancel" in *session/cancel*) ;; *) exit 2;; esac
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"%s"}}\n' "$id" "$ACP_CANCEL_REASON"
+        continue
+      fi
+      if [ -n "$ACP_TEST_TOS_ERROR" ]; then
+        if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
+        fi
+        printf '{"jsonrpc":"2.0","id":%s,"error":%s}\n' "$id" "$ACP_TEST_TOS_ERROR"
+        continue
+      fi
+      if [ "$ACP_TEST_DELAY_AFTER_THOUGHT" = "1" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"planning"}}}}\n' "$sid"
+        sleep 0.06
+      fi
+      if [ -n "$ACP_EMPTY_EVENT" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"%s","content":{"type":"text","text":"planning"}}}}\n' "$sid" "$ACP_EMPTY_EVENT"
+      fi
+      if [ -n "$ACP_REPAIR_JSON" ] && [ -n "$first_reply_sent" ]; then
+        ACP_TEST_REPLY_JSON=$ACP_REPAIR_JSON
+      fi
+      first_reply_sent=1
+      if [ -n "$ACP_TEST_REPLY_JSON" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}\n' "$sid" "$ACP_TEST_REPLY_JSON"
+        if [ "$ACP_EMPTY_USAGE" = "1" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4}}}\n' "$id"
+        else
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        fi
+        continue
+      fi
+      if [ "$ACP_TEST_LICENSE_BANNER" = "1" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$sid" '\u00a0'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ You do not have a valid license of this product."}}}}\n' "$sid"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        continue
+      fi
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Thinking** it over"}}}}\n' "$sid"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"acp ok (%s)"}}}}\n' "$sid" "$sid"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":4,"cachedReadTokens":5,"thoughtTokens":1}}}\n' "$id"
       ;;
@@ -131,9 +183,196 @@ func TestACPModelChoiceSupportsExtendedEfforts(t *testing.T) {
 	}
 }
 
+func TestExecuteStreamACPStreamsThoughtsAsReasoningContent(t *testing.T) {
+	useTempModelCache(t)
+	cfg, _, _, _ := setupFakeACP(t)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "acp@example.com")
+
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, chunk []byte) error {
+		stream.Write(chunk)
+		return nil
+	}
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+
+	req := rpcExecutorRequest{
+		StreamID:     "s-thoughts",
+		Model:        "agy/gemini-4-hydrogen",
+		AuthMetadata: map[string]any{"type": providerID, "home": acctHome},
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hello"}]}`),
+	}
+	cfg.AccountHome = acctHome
+	executeStreamACP(req, cfg, agyOptions{NativeModel: "gemini-4-hydrogen"})
+	if closeErr != nil {
+		t.Fatalf("stream closed with error: %v", closeErr)
+	}
+
+	s := stream.String()
+	thought := strings.Index(s, `"reasoning_content":"**Thinking** it over"`)
+	reply := strings.Index(s, `"content":"acp ok (`)
+	if thought < 0 || reply < thought || strings.Count(s, "Thinking") != 1 {
+		t.Fatalf("want the thought as reasoning_content once, before the reply content; got %s", s)
+	}
+}
+
+func TestACPDeferredStreamStart(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply, code string
+		status            int
+	}{
+		{"capacity", "⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model test on the server)", "agy_upstream_unavailable", 503},
+		{"quota", "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 30m.", "agy_rate_limit", 429},
+		{"not-found", observedNotFound, "agy_upstream_not_found", 502},
+		{"malformed", malformedEditCall, "invalid_tool_call", 502},
+		{"text", "answer", "", 0},
+		{"tool", `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempModelCache(t)
+			reply, _ := json.Marshal(tc.reply)
+			t.Setenv("ACP_TEST_DELAY_AFTER_THOUGHT", "1")
+			t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+			cfg, _, _, _ := setupFakeACP(t)
+			cfg.AccountHome = t.TempDir()
+			signInAccount(t, cfg.AccountHome, "acp@example.com")
+			cfg.ACPDeferStreamStart = true
+			prevEmit, prevClose, prevInterval := chatStreamEmitChunk, chatStreamClose, streamKeepaliveOverride
+			t.Cleanup(func() {
+				chatStreamEmitChunk, chatStreamClose, streamKeepaliveOverride = prevEmit, prevClose, prevInterval
+			})
+			streamKeepaliveOverride = 5 * time.Millisecond
+			var stream strings.Builder
+			chatStreamEmitChunk = func(_ string, raw []byte) error { stream.Write(raw); return nil }
+			var closeErr error
+			chatStreamClose = func(_ string, err error) { closeErr = err }
+			req := rpcExecutorRequest{StreamID: "deferred", Payload: []byte(`{"messages":[{"role":"user","content":"hello"}],"tools":[` + typedEditTool + `]}`)}
+			executeStreamACP(req, cfg, agyOptions{HasTools: true})
+			if tc.code != "" {
+				pe := asPluginError(closeErr)
+				if pe.Code != tc.code || pe.HTTPStatus != tc.status || stream.Len() != 0 {
+					t.Fatalf("want %s/%d before any payload, got %s/%d after %d bytes", tc.code, tc.status, pe.Code, pe.HTTPStatus, stream.Len())
+				}
+				if tc.status == 429 && pe.RetryAfterSeconds != 1800 {
+					t.Fatalf("lost quota reset: %+v", pe)
+				}
+				return
+			}
+			want := `"content":"answer"`
+			if tc.name == "tool" {
+				want = `"tool_calls":[`
+			}
+			text := stream.String()
+			thought := `"reasoning_content":"planning"`
+			before, _, _ := strings.Cut(text, thought)
+			if closeErr != nil || strings.Count(text, thought) != 1 || strings.Count(text, want) != 1 || strings.Index(text, thought) > strings.Index(text, want) || strings.Contains(before, `"content":""`) {
+				t.Fatalf("unexpected response: err=%v stream=%.400s", closeErr, text)
+			}
+		})
+	}
+}
+
+func TestACPToolCallStripsTrailingText(t *testing.T) {
+	useTempModelCache(t)
+	valid := `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`
+	reply, err := json.Marshal(valid + "\n连同前面建立的 Design System，現在準備繪製 Detail Views。")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "acp@example.com")
+	req := rpcExecutorRequest{
+		StreamID: "s-trailing-tool-text",
+		Payload:  []byte(`{"messages":[{"role":"user","content":"edit this"}],"tools":[` + typedEditTool + `]}`),
+	}
+	opts := agyOptions{HasTools: true}
+	if res, _, err := executeNonStreamACP(req, cfg, opts); err != nil || !strings.HasPrefix(res.Response, valid) {
+		t.Fatalf("non-stream failed: err=%v resp=%q", err, res.Response)
+	}
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, raw []byte) error { stream.Write(raw); return nil }
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+	executeStreamACP(req, cfg, opts)
+	text := stream.String()
+	if closeErr != nil || !strings.Contains(text, `"tool_calls":[`) || !strings.Contains(text, `"finish_reason":"tool_calls"`) || strings.Contains(text, "Detail Views") {
+		t.Fatalf("unexpected ACP stream output: err=%v stream=%q", closeErr, text)
+	}
+}
+
+func TestMalformedToolCallACP(t *testing.T) {
+	useTempModelCache(t)
+	reply, err := json.Marshal(malformedEditCall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "acp@example.com")
+	req := rpcExecutorRequest{
+		StreamID: "s-malformed-tool",
+		Payload:  []byte(`{"messages":[{"role":"user","content":"edit this"}],"tools":[` + typedEditTool + `]}`),
+	}
+	opts := agyOptions{HasTools: true}
+	if _, _, err := executeNonStreamACP(req, cfg, opts); err == nil || asPluginError(err).Code != "invalid_tool_call" {
+		t.Fatalf("non-stream error = %v, want invalid_tool_call", err)
+	}
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, raw []byte) error { stream.Write(raw); return nil }
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+	executeStreamACP(req, cfg, opts)
+	if closeErr == nil || asPluginError(closeErr).Code != "invalid_tool_call" || stream.Len() != 0 {
+		t.Fatalf("expected only invalid_tool_call; got err=%v stream=%q", closeErr, stream.String())
+	}
+}
+
+func TestExecuteStreamACPHoldsSplitUnicodeLicenseBanner(t *testing.T) {
+	useTempModelCache(t)
+	t.Setenv("ACP_TEST_LICENSE_BANNER", "1")
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.AutoDisableTOS = false
+	setConfig(cfg)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "acp@example.com")
+
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, chunk []byte) error {
+		stream.Write(chunk)
+		return nil
+	}
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+	req := rpcExecutorRequest{
+		StreamID:     "s-license-banner",
+		Model:        "agy/gemini-4-hydrogen",
+		AuthMetadata: map[string]any{"type": providerID, "home": cfg.AccountHome},
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hello"}]}`),
+	}
+	executeStreamACP(req, cfg, agyOptions{NativeModel: "gemini-4-hydrogen"})
+	if closeErr == nil || asPluginError(closeErr).Code != "agy_license_unavailable" {
+		t.Fatalf("stream close error = %v, want agy_license_unavailable", closeErr)
+	}
+	if stream.Len() != 0 {
+		t.Fatalf("whitespace/banner was emitted as successful SSE: %q", stream.String())
+	}
+}
+
 func TestACPResidentExecutionAndSessionReuse(t *testing.T) {
 	useTempModelCache(t)
-	_, pidLog, modelLog, promptLog := setupFakeACP(t)
+	cfg, pidLog, modelLog, promptLog := setupFakeACP(t)
 	acctHome := t.TempDir()
 	signInAccount(t, acctHome, "acp@example.com")
 	authMeta := map[string]any{"type": providerID, "home": acctHome}
@@ -193,6 +432,14 @@ func TestACPResidentExecutionAndSessionReuse(t *testing.T) {
 	if !strings.Contains(string(modelsRaw), "gemini-4-hydrogen-xhigh") {
 		t.Fatalf("expected xhigh model variant selected, got %q", string(modelsRaw))
 	}
+	levels := map[string][]string{}
+	cfg.AccountHome = acctHome
+	for _, m := range discoverModels(cfg) {
+		levels[m.ID] = m.Thinking.Levels
+	}
+	if fmt.Sprint(levels["agy/gemini-4-hydrogen"]) != "[xhigh max]" || len(levels["agy/gemini-4-hydrogen-xhigh"]) != 0 {
+		t.Fatalf("effort levels should come from the model's agy variants, got %v", levels)
+	}
 	promptsRaw, _ := os.ReadFile(promptLog)
 	promptLines := strings.Split(strings.TrimSpace(string(promptsRaw)), "\n")
 	if len(promptLines) != 2 {
@@ -212,9 +459,159 @@ func TestUseACPFallsBackToPrintForConversationID(t *testing.T) {
 	if useACP(cfg, agyOptions{ConversationID: "agy.v1.abc"}) {
 		t.Fatal("requests with conversation_id must stay on print mode")
 	}
+	if useACP(cfg, agyOptions{HasVideo: true}) {
+		t.Fatal("video requests must stay on print mode")
+	}
 	cfg.Mode = modePrint
 	if useACP(cfg, agyOptions{}) {
 		t.Fatal("mode=print must not use ACP")
+	}
+}
+
+func TestACPMediaRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name, block string
+		wantACP     bool
+		resource    bool
+	}{
+		{"text", `{"type":"text","text":"plain"}`, true, false},
+		{"image", `{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}`, true, false},
+		{"audio", `{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}}`, true, true},
+		{"file", `{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}`, true, true},
+		{"input_file", `{"type":"input_file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}`, true, true},
+		{"video_url", `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA=="}}`, false, false},
+		{"input_video", `{"type":"input_video","input_video":{"data":"AA=="}}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.Mode, cfg.Workdir = modeACP, t.TempDir()
+			payload := []byte(`{"messages":[{"role":"user","content":[` + tc.block + `]}]}`)
+			req := rpcExecutorRequest{Payload: payload}
+			opts, _ := parseExecutionOptions(req, cfg)
+			if useACP(cfg, opts) != tc.wantACP {
+				t.Fatalf("useACP = %v, want %v", !tc.wantACP, tc.wantACP)
+			}
+			if tc.resource {
+				chatReq, err := decodeChatRequest(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				blocks, refs, err := buildACPBlocks(&acpPlan{cfg: cfg, opts: opts, chatReq: chatReq})
+				defer releaseMediaRefs(refs)
+				if err != nil || len(blocks) != 2 || blocks[1]["type"] != "resource_link" || len(refs) != 1 {
+					t.Fatalf("expected a staged ACP resource_link: blocks=%v refs=%v err=%v", blocks, refs, err)
+				}
+			}
+		})
+	}
+}
+
+func TestACPMediaRoutingIgnoresHistoricalVideo(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Mode, cfg.Workdir = modeACP, t.TempDir()
+	payload := []byte(`{"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.test/expired.mp4"}},{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}},{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}]},{"role":"assistant","content":"reviewed"},{"role":"user","content":"follow-up"}]}`)
+	opts, _ := parseExecutionOptions(rpcExecutorRequest{Payload: payload}, cfg)
+	if !useACP(cfg, opts) {
+		t.Error("an old video should not force print mode")
+	}
+	chatReq, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attachments []acpPromptBlock
+	prompt, err := buildChatPromptWithAttachments(chatReq, "", cfg.Workdir, false, &attachments, nil)
+	defer releaseMediaRefs(mediaPathsFromBlocks(attachments))
+	// Inline audio and files are replayed so a fresh ACP session still sees them;
+	// the remote video is not fetched again.
+	if err != nil || len(attachments) != 2 {
+		t.Fatalf("expected the inline historical audio and file to be replayed: err=%v attachments=%v", err, attachments)
+	}
+	for _, a := range attachments {
+		if a["type"] != "resource_link" {
+			t.Errorf("expected resource_link attachments, got %v", a)
+		}
+	}
+	if !strings.Contains(prompt, "[Earlier video attachment not reloaded]") {
+		t.Errorf("missing marker for historical remote video: %q", prompt)
+	}
+	for _, label := range []string{"audio", "file"} {
+		if strings.Contains(prompt, "[Earlier "+label+" attachment not reloaded]") {
+			t.Errorf("inline historical %s should be replayed, not marked: %q", label, prompt)
+		}
+	}
+}
+
+func TestACPHistoricalMediaReplay(t *testing.T) {
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("historical remote media must not be fetched: %s", r.URL)
+		return nil, errors.New("expired")
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	workdir := t.TempDir()
+	cases := []struct {
+		name, content, marker string
+		attachments           int
+	}{
+		{"audio", `[{"type":"text","text":"listen"},{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]`, "", 1},
+		{"audio data URL", `[{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]`, "", 1},
+		{"file data", `[{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}]`, "", 1},
+		{"remote file", `[{"type":"file","file":{"filename":"a.pdf","file_url":"https://example.test/a.pdf"}}]`, "[Earlier file attachment not reloaded]", 0},
+		{"remote video", `[{"type":"input_video","input_video":{"url":"HTTPS://example.test/v.mp4"}}]`, "[Earlier video attachment not reloaded]", 0},
+		{"bad audio", `[{"type":"input_audio","input_audio":{"data":"!!not base64!!","format":"wav"}}]`, "[Earlier audio attachment not reloaded]", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := chatCompletionRequest{Messages: []chatMessage{
+				{Role: "user", Content: json.RawMessage(tc.content)},
+				{Role: "assistant", Content: json.RawMessage(`"noted"`)},
+				{Role: "user", Content: json.RawMessage(`"what was it?"`)},
+			}}
+			var attachments []acpPromptBlock
+			prompt, err := buildChatPromptWithAttachments(req, "", workdir, false, &attachments, nil)
+			defer releaseMediaRefs(mediaPathsFromBlocks(attachments))
+			if err != nil || len(attachments) != tc.attachments {
+				t.Fatalf("err=%v attachments=%v", err, attachments)
+			}
+			if tc.marker != "" && !strings.Contains(prompt, tc.marker) {
+				t.Errorf("missing %q: %q", tc.marker, prompt)
+			}
+			if tc.marker == "" && !strings.Contains(prompt, "[Attached ") {
+				t.Errorf("replayed attachment not labelled: %q", prompt)
+			}
+		})
+	}
+}
+
+func TestPrintModeSkipsHistoricalInlineMedia(t *testing.T) {
+	req := chatCompletionRequest{Messages: []chatMessage{
+		{Role: "user", Content: json.RawMessage(`[{"type":"input_audio","input_audio":{"data":"UklGRgAAAABXQVZFZm10IA==","format":"wav"}}]`)},
+		{Role: "assistant", Content: json.RawMessage(`"noted"`)},
+		{Role: "user", Content: json.RawMessage(`"what was it?"`)},
+	}}
+	prompt, refs, err := buildChatPromptTracked(req, "", t.TempDir())
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 0 || !strings.Contains(prompt, "[Earlier audio attachment not reloaded]") {
+		t.Fatalf("print mode should keep skipping historical media: err=%v refs=%v prompt=%q", err, refs, prompt)
+	}
+}
+
+func TestACPMediaRoutingIgnoresUnresolvedFileID(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Mode, cfg.Workdir = modeACP, t.TempDir()
+	payload := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":"keep this"},{"type":"input_file","file_id":"f1"},{"type":"file","file":{"filename":"a.pdf","file_data":"JVBERg=="}}]}]}`)
+	opts, _ := parseExecutionOptions(rpcExecutorRequest{Payload: payload}, cfg)
+	if !useACP(cfg, opts) {
+		t.Fatal("file_id must not force print mode")
+	}
+	chatReq, err := decodeChatRequest(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, refs, err := buildACPBlocks(&acpPlan{cfg: cfg, opts: opts, chatReq: chatReq})
+	defer releaseMediaRefs(refs)
+	if err != nil || len(blocks) != 2 || !strings.Contains(fmt.Sprint(blocks[0]["text"]), "keep this") || blocks[1]["type"] != "resource_link" || len(refs) != 1 {
+		t.Fatalf("expected text and one usable file: blocks=%v refs=%v err=%v", blocks, refs, err)
 	}
 }
 
@@ -792,5 +1189,705 @@ func TestACPMaxPromptActionErrorReturns413AndRestoresSession(t *testing.T) {
 	}
 	if restored := takeConv(key); restored == nil || restored.sessionID != "sess-1" {
 		t.Fatalf("expected cached ACP session to be restored after 413 error, got %+v", restored)
+	}
+}
+
+func TestACPStagesOversizedFullPrompt(t *testing.T) {
+	useTempStagingDir(t)
+	setConfig(pluginConfig{BinaryPath: "agy", Mode: modeACP, MaxPromptBytes: 20000, MaxPromptAction: promptActionStage})
+	t.Cleanup(func() {
+		dropAllConvs()
+		setConfig(defaultConfig())
+	})
+	cfg := currentConfig()
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen"}
+	blob := strings.Repeat("x", 30000)
+	req := rpcExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","messages":[{"role":"user","content":"` + blob + ` END-OF-REQUEST"}]}`),
+	}
+
+	plan, err := planACP(req, opts, cfg)
+	if err != nil {
+		t.Fatalf("oversized ACP prompt should be staged, got %v", err)
+	}
+	handoff, _ := plan.full[0]["text"].(string)
+	if len(plan.full) != 1 || len(handoff) > 4096 || strings.Contains(handoff, blob) {
+		t.Fatalf("expected one short handoff block, got %d blocks and %d bytes", len(plan.full), len(handoff))
+	}
+	staged, err := os.ReadFile(stagedPathFromHandoff(t, handoff))
+	if err != nil {
+		t.Fatalf("staged file missing: %v", err)
+	}
+	// agy cuts inline input from the tail, so the end of the request is what staging must preserve.
+	if !strings.HasPrefix(string(staged), bridgePreamble(true, false, false)) || !strings.HasSuffix(strings.TrimSpace(string(staged)), "END-OF-REQUEST") {
+		t.Fatalf("staged file must carry the staged read policy and the whole request, got %d bytes", len(staged))
+	}
+	if plan.stagedBytes != len(staged) {
+		t.Fatalf("stagedBytes = %d, file size = %d", plan.stagedBytes, len(staged))
+	}
+	plan.release()
+	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staging root not empty after release: %v", entries)
+	}
+
+	cfg.MaxPromptBytes = 0
+	inline, err := planACP(req, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, _ := inline.full[0]["text"].(string); !strings.Contains(text, blob) || inline.stagedBytes != 0 {
+		t.Fatalf("max_prompt_bytes=0 must keep the ACP prompt inline, staged=%d", inline.stagedBytes)
+	}
+}
+
+func TestACPStagesOversizedFollowUpOnReusedSession(t *testing.T) {
+	useTempStagingDir(t)
+	setConfig(pluginConfig{BinaryPath: "agy", Mode: modeACP, MaxPromptBytes: 20000, MaxPromptAction: promptActionStage})
+	t.Cleanup(func() {
+		dropAllConvs()
+		setConfig(defaultConfig())
+	})
+	cfg := currentConfig()
+	opts := agyOptions{NativeModel: "gemini-4-hydrogen", HasTools: true}
+	priorMsgs := []chatMessage{
+		{Role: "user", Content: json.RawMessage(`"earlier question"`)},
+		{Role: "assistant", Content: json.RawMessage(`"earlier answer"`)},
+	}
+	client := &acpClient{
+		dead: make(chan struct{}),
+		in:   nopWriteCloser{},
+		cmd:  &exec.Cmd{},
+	}
+	blob := strings.Repeat("y", 30000)
+	req := rpcExecutorRequest{
+		Model:   "agy/gemini-4-hydrogen",
+		Payload: []byte(`{"model":"agy/gemini-4-hydrogen","tools":[{"type":"function","function":{"name":"sample"}}],"messages":[{"role":"user","content":"earlier question"},{"role":"assistant","content":"earlier answer"},{"role":"user","content":"` + blob + `"}]}`),
+	}
+	putConv(convKey(convScope(cfg, opts), declaredTools(req.Payload), priorMsgs), &acpConv{client: client, sessionID: "sess-1"})
+	plan, err := planACP(req, opts, cfg)
+	if err != nil {
+		t.Fatalf("oversized ACP follow-up should be staged, got %v", err)
+	}
+	if plan.reuse == nil || plan.reuse.sessionID != "sess-1" {
+		t.Fatalf("oversized follow-up must keep the reused session, got %+v", plan.reuse)
+	}
+	handoff, _ := plan.follow[0]["text"].(string)
+	if !strings.Contains(handoff, "<function_calls>") || strings.Contains(handoff, "tool_calls JSON") {
+		t.Fatalf("staged follow-up must advertise the current tool format, got %q", handoff)
+	}
+	staged, err := os.ReadFile(stagedPathFromHandoff(t, handoff))
+	if err != nil {
+		t.Fatalf("staged file missing: %v", err)
+	}
+	if len(handoff) > 4096 || !strings.Contains(string(staged), blob) || strings.Contains(string(staged), "earlier question") {
+		t.Fatalf("follow-up file must hold only the new messages, got handoff=%d staged=%d bytes", len(handoff), len(staged))
+	}
+	plan.release()
+	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staging root not empty after release: %v", entries)
+	}
+}
+
+func TestACPStagedPromptReachesAgyAsHandoffAndIsRemoved(t *testing.T) {
+	useTempModelCache(t)
+	useTempStagingDir(t)
+	cfg, _, _, promptLog := setupFakeACP(t)
+	cfg.MaxPromptBytes = 20000
+	setConfig(cfg)
+	acctHome := t.TempDir()
+	signInAccount(t, acctHome, "acp@example.com")
+
+	blob := strings.Repeat("z", 30000)
+	resp, err := executeNonStream(rpcExecutorRequest{
+		Model:        "agy/gemini-4-hydrogen:xhigh",
+		AuthMetadata: map[string]any{"type": providerID, "home": acctHome},
+		Payload:      []byte(`{"model":"agy/gemini-4-hydrogen:xhigh","messages":[{"role":"user","content":"` + blob + `"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("staged ACP turn failed: %v", err)
+	}
+	if resp.Headers.Get(promptStagedHeader) == "" || resp.Metadata["agy_prompt_staged_bytes"] == nil {
+		t.Fatalf("staged ACP turn must report its size, headers=%v metadata=%v", resp.Headers, resp.Metadata)
+	}
+	prompts, _ := os.ReadFile(promptLog)
+	if !strings.Contains(string(prompts), "READ THIS FIRST") || strings.Contains(string(prompts), blob) {
+		t.Fatalf("agy must receive the short handoff instead of the oversized prompt, got %d bytes", len(prompts))
+	}
+	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
+		t.Fatalf("staged file not removed after the turn: %v", entries)
+	}
+}
+
+// syncBuf is a goroutine-safe sink for an acpClient's stdin: sessions are closed asynchronously.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *syncBuf) Close() error { return nil }
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func waitForClose(t *testing.T, buf *syncBuf, sessionID string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(buf.String(), `"session/close"`) || !strings.Contains(buf.String(), sessionID) {
+		if time.Now().After(deadline) {
+			t.Fatalf("session %s was not closed; client input: %q", sessionID, buf.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestACPSessionTTLsFollowConfig(t *testing.T) {
+	setupFakeACP(t)
+	t.Cleanup(dropAllConvs)
+	cfg := currentConfig()
+	cfg.ACPSessionIdleTTL = 12 * time.Hour
+	cfg.ACPOneShotSessionTTL = 2 * time.Minute
+	opts := agyOptions{NativeModel: "gemini-3.8-flash"}
+	client := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+
+	oneShot, err := decodeChatRequest([]byte(`{"model":"agy/gemini-3.8-flash","messages":[{"role":"user","content":"rate this"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1 := &acpConv{client: client, sessionID: "sess-oneshot"}
+	(&acpPlan{scope: convScope(cfg, opts), messages: oneShot.Messages, chatReq: oneShot, opts: opts, cfg: cfg}).retainConv(c1, "ok", nil, false)
+	if c1.ttl() != 2*time.Minute {
+		t.Fatalf("tool-less turn kept for %v, want 2m", c1.ttl())
+	}
+
+	agent, err := decodeChatRequest([]byte(`{"model":"agy/gemini-3.8-flash","messages":[{"role":"user","content":"work"}],
+		"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := &acpConv{client: client, sessionID: "sess-agent"}
+	(&acpPlan{scope: convScope(cfg, opts), tools: agent.Tools, messages: agent.Messages, chatReq: agent, opts: opts, cfg: cfg}).retainConv(c2, "done", nil, false)
+	if c2.ttl() != 12*time.Hour {
+		t.Fatalf("tool turn kept for %v, want 12h", c2.ttl())
+	}
+}
+
+// An expired session must not be resumed even when no later insertion has swept the cache.
+func TestACPExpiredSessionIsNotReusedOnLookup(t *testing.T) {
+	t.Cleanup(dropAllConvs)
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+
+	stale := &acpConv{client: client, sessionID: "sess-stale", idleTTL: time.Minute}
+	other := &acpConv{client: client, sessionID: "sess-other-stale", idleTTL: time.Minute}
+	fresh := &acpConv{client: client, sessionID: "sess-fresh", idleTTL: time.Minute}
+	putConv("k-stale", stale)
+	putConv("k-other", other)
+	putConv("k-fresh", fresh)
+	past := time.Now().Add(-2 * time.Minute)
+	acpConvs.Lock()
+	stale.lastUsed, other.lastUsed = past, past
+	acpConvs.Unlock()
+
+	if got := takeConv("k-stale"); got != nil {
+		t.Fatalf("expired session was reused: %+v", got)
+	}
+	waitForClose(t, buf, "sess-stale")
+	// The lookup also sweeps other expired entries, without touching live ones.
+	waitForClose(t, buf, "sess-other-stale")
+	acpConvs.Lock()
+	_, otherLeft := acpConvs.m["k-other"]
+	_, freshLeft := acpConvs.m["k-fresh"]
+	acpConvs.Unlock()
+	if otherLeft || !freshLeft {
+		t.Fatalf("sweep: other expired kept=%v, fresh kept=%v", otherLeft, freshLeft)
+	}
+	if got := takeConv("k-fresh"); got != fresh {
+		t.Fatalf("live session not returned: %+v", got)
+	}
+}
+
+func TestACPSessionCacheSizeFollowsConfig(t *testing.T) {
+	t.Cleanup(dropAllConvs)
+	prev := currentConfig()
+	t.Cleanup(func() { setConfig(prev) })
+	cfg := prev
+	cfg.ACPSessionCacheSize = 16
+	setConfig(cfg)
+	client := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+	for i := 0; i < 20; i++ {
+		putConv(fmt.Sprintf("k-%d", i), &acpConv{client: client, sessionID: fmt.Sprintf("s-%d", i)})
+	}
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	acpConvs.Unlock()
+	if n != 16 {
+		t.Fatalf("cache holds %d sessions, want 16", n)
+	}
+}
+
+// Lowering acp_session_cache_size trims the cache at once, without waiting for another insertion.
+func TestACPLoweredCacheSizeAppliesImmediately(t *testing.T) {
+	t.Cleanup(dropAllConvs)
+	prev := currentConfig()
+	t.Cleanup(func() { setConfig(prev) })
+	cfg := prev
+	cfg.ACPSessionCacheSize = 256
+	setConfig(cfg)
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	for i := 0; i < 20; i++ {
+		putConv(fmt.Sprintf("k-%d", i), &acpConv{client: client, sessionID: fmt.Sprintf("s-%d", i)})
+		time.Sleep(time.Millisecond) // distinct lastUsed so the LRU order is deterministic
+	}
+	cfg.ACPSessionCacheSize = 16
+	setConfig(cfg)
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	_, oldestLeft := acpConvs.m["k-0"]
+	_, newestLeft := acpConvs.m["k-19"]
+	acpConvs.Unlock()
+	if n != 16 || oldestLeft || !newestLeft {
+		t.Fatalf("after lowering the cap: %d sessions, oldest kept=%v, newest kept=%v", n, oldestLeft, newestLeft)
+	}
+	waitForClose(t, buf, `"s-0"`)
+}
+
+// An insertion racing with a lowered cap never leaves the cache above the new cap: the cap is read
+// under the same lock as the insertion.
+func TestACPCacheSizeChangeRacingInsertions(t *testing.T) {
+	t.Cleanup(dropAllConvs)
+	prev := currentConfig()
+	t.Cleanup(func() { setConfig(prev) })
+	client := &acpClient{dead: make(chan struct{}), in: &syncBuf{}, pending: map[int64]chan acpReply{}}
+	for round := 0; round < 20; round++ {
+		dropAllConvs()
+		cfg := prev
+		cfg.ACPSessionCacheSize = 256
+		setConfig(cfg)
+		for i := 0; i < 40; i++ {
+			putConv(fmt.Sprintf("pre-%d-%d", round, i), &acpConv{client: client, sessionID: "s"})
+		}
+		var wg sync.WaitGroup
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := 0; i < 25; i++ {
+					putConv(fmt.Sprintf("r-%d-%d-%d", round, w, i), &acpConv{client: client, sessionID: "s"})
+				}
+			}(w)
+		}
+		cfg.ACPSessionCacheSize = 16
+		setConfig(cfg)
+		wg.Wait()
+		acpConvs.Lock()
+		n := len(acpConvs.m)
+		acpConvs.Unlock()
+		if n > 16 {
+			t.Fatalf("round %d: cache holds %d sessions after lowering the cap to 16", round, n)
+		}
+	}
+}
+
+// An empty reply keeps the session for an exact retry of that turn only.
+func TestACPEmptyReplyKeepsSessionForExactRetryOnly(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	opts := agyOptions{NativeModel: "gemini-4-neon", ReasoningEffort: "high"}
+	t.Cleanup(dropAllConvs)
+
+	turn1, err := decodeChatRequest([]byte(`{"model":"agy/gemini-4-neon:high","messages":[{"role":"user","content":"start"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	conv := &acpConv{client: client, sessionID: "sess-empty"}
+	(&acpPlan{scope: convScope(cfg, opts), tools: turn1.Tools, messages: turn1.Messages, chatReq: turn1, opts: opts, cfg: cfg}).retainConv(conv, "first answer", nil, false)
+
+	request := func(next string) rpcExecutorRequest {
+		return rpcExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[
+			{"role":"user","content":"start"},
+			{"role":"assistant","content":"first answer"},
+			{"role":"user","content":"` + next + `"}
+		]}`)}
+	}
+
+	// Turn 2 continues the session, then agy answers with no text.
+	plan2, err := planACP(request("next step"), opts, cfg)
+	if err != nil || plan2.reuse != conv {
+		t.Fatalf("turn 2: expected reuse of sess-empty, got plan=%+v err=%v", plan2, err)
+	}
+	plan2.retainConv(plan2.reuse, "  ", nil, false)
+
+	// A different follow-up sharing the prefix must not continue a session that already saw "next step".
+	other, err := planACP(request("something else"), opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.reuse != nil {
+		t.Fatalf("different follow-up resumed the session kept after the empty reply")
+	}
+
+	// The exact retry continues the session and resends the turn with a note.
+	retry, err := planACP(request("next step"), opts, cfg)
+	if err != nil || retry.reuse != conv {
+		t.Fatalf("retry: expected reuse of sess-empty, got plan=%+v err=%v", retry, err)
+	}
+	text := fmt.Sprint(retry.follow[0]["text"])
+	if !strings.HasPrefix(text, emptyRetryNote) || !strings.Contains(text, "next step") || strings.Contains(text, "first answer") {
+		t.Fatalf("retry: expected the note and only the new turn, got %q", text)
+	}
+	if strings.Contains(buf.String(), "sess-empty") {
+		t.Fatalf("the kept session was closed: %q", buf.String())
+	}
+
+	// A successful retry is stored under the normal key for the next turn.
+	retry.retainConv(retry.reuse, "second answer", nil, false)
+	next, err := planACP(rpcExecutorRequest{Model: "agy/gemini-4-neon:high", Payload: []byte(`{"model":"agy/gemini-4-neon:high","messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":"first answer"},
+		{"role":"user","content":"next step"},
+		{"role":"assistant","content":"second answer"},
+		{"role":"user","content":"third"}
+	]}`)}, opts, cfg)
+	if err != nil || next.reuse != conv {
+		t.Fatalf("turn after the retry: expected reuse, got plan=%+v err=%v", next, err)
+	}
+}
+
+// A first turn that ends empty has no history worth keeping and is closed as before.
+func TestACPEmptyFirstTurnClosesSession(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	opts := agyOptions{NativeModel: "gemini-4-neon"}
+	t.Cleanup(dropAllConvs)
+	turn, err := decodeChatRequest([]byte(`{"model":"agy/gemini-4-neon","messages":[{"role":"user","content":"start"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	(&acpPlan{scope: convScope(cfg, opts), messages: turn.Messages, chatReq: turn, opts: opts, cfg: cfg}).retainConv(&acpConv{client: client, sessionID: "sess-first"}, "", nil, false)
+	waitForClose(t, buf, "sess-first")
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	acpConvs.Unlock()
+	if n != 0 {
+		t.Fatalf("first-turn empty reply kept %d sessions", n)
+	}
+}
+
+// A fresh session whose full prompt was staged never saw the history inline, so an empty reply
+// closes it instead of keeping it for a retry that would continue without the history.
+func TestACPEmptyReplyAfterStagedFullPromptClosesSession(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 20000
+	opts := agyOptions{NativeModel: "gemini-4-neon"}
+	t.Cleanup(dropAllConvs)
+	big := strings.Repeat("x", 30000)
+	plan, err := planACP(rpcExecutorRequest{Model: "agy/gemini-4-neon", Payload: []byte(`{"model":"agy/gemini-4-neon","messages":[
+		{"role":"user","content":"start"},
+		{"role":"assistant","content":"` + big + `"},
+		{"role":"user","content":"next step"}
+	]}`)}, opts, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.release()
+	if plan.reuse != nil || len(plan.staged) != 1 {
+		t.Fatalf("expected a staged full prompt on a fresh session, reuse=%v staged=%v", plan.reuse, plan.staged)
+	}
+	buf := &syncBuf{}
+	client := &acpClient{dead: make(chan struct{}), in: buf, pending: map[int64]chan acpReply{}}
+	plan.retainConv(&acpConv{client: client, sessionID: "sess-staged"}, "", nil, false)
+	waitForClose(t, buf, "sess-staged")
+	acpConvs.Lock()
+	n := len(acpConvs.m)
+	acpConvs.Unlock()
+	if n != 0 {
+		t.Fatalf("kept %d sessions after an empty reply to a staged full prompt", n)
+	}
+}
+
+func trimTestPlan(t *testing.T, cfg pluginConfig, body string) *acpPlan {
+	t.Helper()
+	chatReq, err := decodeChatRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := agyOptions{NativeModel: "gemini-4-neon", ReasoningEffort: "high"}
+	return &acpPlan{scope: convScope(cfg, opts), tools: chatReq.Tools, messages: chatReq.Messages, chatReq: chatReq, opts: opts, cfg: cfg}
+}
+
+func TestACPTrimDoesNotFetchHistoricalVideo(t *testing.T) {
+	previous := remoteFetchClientOverride
+	remoteFetchClientOverride = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("trim must not fetch historical video: %s", r.URL.Path)
+		return nil, errors.New("expired video")
+	})}
+	t.Cleanup(func() { remoteFetchClientOverride = previous })
+	cfg := defaultConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 1200
+	cfg.MaxPromptAction = promptActionTrim
+	body := `{"messages":[{"role":"user","content":[{"type":"text","text":"first request"},{"type":"video_url","video_url":{"url":"https://example.test/old.mp4"}}]},{"role":"assistant","content":"` + strings.Repeat("x", 2400) + `"},{"role":"user","content":"follow-up"}]}`
+	p := trimTestPlan(t, cfg, body)
+	defer p.release()
+	blocks, refs, err := buildACPBlocks(p)
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 0 || len(blocks) != 1 || len(p.staged) != 0 {
+		t.Fatalf("expected an inline trimmed prompt with no attachments: err=%v blocks=%d refs=%v staged=%v", err, len(blocks), refs, p.staged)
+	}
+	text := fmt.Sprint(blocks[0]["text"])
+	for _, want := range []string{"first request", "[Earlier video attachment not reloaded]", "omitted", "follow-up"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("trimmed prompt missing %q: %q", want, text)
+		}
+	}
+}
+
+func TestACPTrimDropsMiddleNotTail(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 100000
+	cfg.MaxPromptAction = promptActionTrim
+	big := strings.Repeat("x", 20000)
+	msgs := `{"role":"system","content":"rules"},{"role":"user","content":"the task"}`
+	for i := 0; i < 20; i++ {
+		msgs += fmt.Sprintf(`,{"role":"assistant","content":"step %d %s"},{"role":"user","content":"result %d"}`, i, big, i)
+	}
+	msgs += `,{"role":"user","content":"NEWEST REQUEST"}`
+	body := `{"model":"agy/gemini-4-neon:high","messages":[` + msgs + `]}`
+
+	p := trimTestPlan(t, cfg, body)
+	blocks, _, err := buildACPBlocks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.release()
+	text := fmt.Sprint(blocks[0]["text"])
+	if len(text) > cfg.MaxPromptBytes || len(p.staged) != 0 {
+		t.Fatalf("prompt is %d bytes (limit %d), staged=%v", len(text), cfg.MaxPromptBytes, p.staged)
+	}
+	for _, want := range []string{"rules", "the task", "NEWEST REQUEST", "result 19", "omitted"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("trimmed prompt lost %q", want)
+		}
+	}
+	if strings.Contains(text, "step 0 ") {
+		t.Fatal("the oldest middle message should have been dropped")
+	}
+
+	// Under the limit nothing changes.
+	cfg.MaxPromptBytes = len(text) * 10
+	p2 := trimTestPlan(t, cfg, body)
+	blocks, _, err = buildACPBlocks(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(fmt.Sprint(blocks[0]["text"]), "omitted") {
+		t.Fatal("trimmed a prompt that fits")
+	}
+}
+
+// When the kept head and the newest message cannot fit even with all middle history dropped, the
+// full prompt is staged rather than forwarded oversized (where agy would cut its tail).
+func TestACPTrimFallsBackToStagingWhenHeadDoesNotFit(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 50000
+	cfg.MaxPromptAction = promptActionTrim
+	task := strings.Repeat("t", 60000)
+	body := `{"model":"agy/gemini-4-neon:high","messages":[{"role":"system","content":"rules"},{"role":"user","content":"` + task + `"},
+		{"role":"assistant","content":"middle"},{"role":"user","content":"NEWEST REQUEST"}]}`
+
+	p := trimTestPlan(t, cfg, body)
+	blocks, _, err := buildACPBlocks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.release()
+	text := fmt.Sprint(blocks[0]["text"])
+	if len(p.staged) != 1 || len(text) > cfg.MaxPromptBytes || !strings.Contains(text, "READ THIS FIRST") {
+		t.Fatalf("expected a staged handoff, got staged=%v, %d-byte prompt", p.staged, len(text))
+	}
+	staged, err := os.ReadFile(p.staged[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(staged), "NEWEST REQUEST") || !strings.Contains(string(staged), "middle") || strings.Contains(string(staged), "omitted") {
+		t.Fatal("the staged file should hold the full, untrimmed prompt")
+	}
+}
+
+// The kept tail never starts with tool results whose assistant tool call was dropped.
+func TestACPTrimDoesNotOrphanToolResults(t *testing.T) {
+	setupFakeACP(t)
+	cfg := currentConfig()
+	cfg.Workdir = t.TempDir()
+	cfg.MaxPromptBytes = 60000
+	cfg.MaxPromptAction = promptActionTrim
+	big := strings.Repeat("x", 20000)
+	msgs := `{"role":"user","content":"the task"}`
+	for i := 0; i < 6; i++ {
+		// Large assistant turns and small results, so the cheapest cut lands right before a result.
+		msgs += fmt.Sprintf(`,{"role":"assistant","content":"thinking %d %s","tool_calls":[{"id":"c%d","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c%d","content":"RESULT-%d"}`, i, big, i, i, i)
+	}
+	msgs += `,{"role":"user","content":"NEWEST REQUEST"}`
+	p := trimTestPlan(t, cfg, `{"model":"agy/gemini-4-neon:high","messages":[`+msgs+`],
+		"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}`)
+	blocks, _, err := buildACPBlocks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.release()
+	text := fmt.Sprint(blocks[0]["text"])
+	if len(p.staged) != 0 || !strings.Contains(text, "omitted") || !strings.Contains(text, "NEWEST REQUEST") {
+		t.Fatalf("expected an inline trimmed prompt, staged=%v", p.staged)
+	}
+	// The first message after the omission note must not be a tool result.
+	after := text[strings.Index(text, "omitted"):]
+	next := strings.Index(after, " role=")
+	if next < 0 || strings.HasPrefix(after[next:], " role=tool") {
+		t.Fatalf("kept history starts with an orphaned tool result:\n%.400s", after)
+	}
+}
+
+func TestACPTurnResultClassifiesErrorBannerRegardlessOfUsage(t *testing.T) {
+	usage := agyUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}
+	banner := "⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-high on the server)"
+	if _, err := acpTurnResult("conv-1", banner, usage); err == nil {
+		t.Fatal("expected an error banner turn to fail even when usage is non-zero")
+	} else if pe := asPluginError(err); pe.Code != "agy_upstream_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("got %s/%d, want agy_upstream_unavailable/503", pe.Code, pe.HTTPStatus)
+	}
+
+	licenseBanner := "⚠ You do not have a valid license of this product. Please contact your administrator to request a license. Also, please try using the latest version and logging in again."
+	if _, err := acpTurnResult("conv-1", licenseBanner, usage); err == nil {
+		t.Fatal("expected license banner turn to fail even when usage is non-zero")
+	} else if pe := asPluginError(err); pe.Code != "agy_license_unavailable" || pe.HTTPStatus != http.StatusServiceUnavailable || !pe.Retryable {
+		t.Fatalf("got %s/%d retryable=%v, want agy_license_unavailable/503 retryable", pe.Code, pe.HTTPStatus, pe.Retryable)
+	}
+
+	quotaBanner := "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 98h43m51s."
+	if _, err := acpTurnResult("conv-1", quotaBanner, agyUsage{}); err == nil {
+		t.Fatal("expected quota banner turn to fail even with zero usage")
+	} else if pe := asPluginError(err); pe.Code != "agy_rate_limit" || pe.HTTPStatus != http.StatusTooManyRequests || !pe.Retryable || pe.RetryAfterSeconds != 355431 {
+		t.Fatalf("got %s/%d retryable=%v after=%d, want agy_rate_limit/429 retryable=true after=355431", pe.Code, pe.HTTPStatus, pe.Retryable, pe.RetryAfterSeconds)
+	}
+
+	answer := "⚠ Heads up: the build finished successfully, see the log for details."
+	res, err := acpTurnResult("conv-1", answer, usage)
+	if err != nil {
+		t.Fatalf("ordinary ⚠ answer should succeed, got %v", err)
+	}
+	if res.Response != answer || res.Usage.TotalTokens != 15 || res.ConversationID != "conv-1" || res.Status != "SUCCESS" {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+
+	kubernetesAnswer := "⚠ There is no capacity available in your Kubernetes cluster. Add a node."
+	res, err = acpTurnResult("conv-2", kubernetesAnswer, usage)
+	if err != nil {
+		t.Fatalf("ordinary answer mentioning capacity should succeed, got %v", err)
+	}
+	if res.Response != kubernetesAnswer {
+		t.Fatalf("unexpected result: %#v", res)
+	}
+}
+
+// The accepted TOS wording "for violating the Terms of Service" must classify
+// as a credential error and honor AutoDisableTOS.
+func TestACPTurnResultTOSWordingDoesNotDisable(t *testing.T) {
+	banner := "⚠ This service has been disabled in this account for violating the Terms of Service. Please submit an appeal."
+	usage := agyUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}
+	orig := currentConfig()
+	defer setConfig(orig)
+	for _, autoDisable := range []bool{true, false} {
+		cfg := orig
+		cfg.AutoDisableTOS = autoDisable
+		setConfig(cfg)
+		_, err := acpTurnResult("conv-1", banner, usage)
+		if err == nil {
+			t.Fatalf("auto-disable=%v: expected TOS banner to fail", autoDisable)
+		}
+		pe := asPluginError(err)
+		wantCode := "agy_permission_denied"
+		if pe.Code != wantCode || pe.HTTPStatus != http.StatusForbidden || pe.Retryable {
+			t.Fatalf("auto-disable=%v: got %s/%d retryable=%v, want %s/403 non-retryable", autoDisable, pe.Code, pe.HTTPStatus, pe.Retryable, wantCode)
+		}
+	}
+}
+
+func TestStreamHeldForLeadingBanner(t *testing.T) {
+	cases := []struct {
+		streamed string
+		emitted  int
+		want     bool
+	}{
+		{"", 0, true},
+		{" ", 0, true},
+		{"\n\t ", 0, true},
+		{" hello", 0, false},
+		{"\u00a0", 0, true},
+		{"\u2003 hello", 0, false},
+		{"⚠ No capacity available", 0, true},
+		{" \n⚠ No capacity available", 0, true},
+		{"\u00a0⚠ No capacity available", 0, true},
+		{"\xe2", 0, true},
+		{"\xe2\x9a", 0, true},
+		{"⚠ H", 0, false},
+		{"⚠ Heads up: the build finished successfully", 0, false},
+		{"⚠ Individual quota reached is a dashboard metric", 0, false},
+		{"⚠ Individual quota reached.", 0, true},
+		{"⚠ This service has been dis", 0, true},
+		{"⚠ this service has been disabled in this account", 0, true},
+		{"⚠ You do not have a valid", 0, true},
+		{"⚠ Eligibility check failed", 0, true},
+		{"⚠ Antigravity weekly limit", 0, true},
+		{"hello", 5, false},
+		{"⚠ later", 5, false},
+	}
+	for _, tc := range cases {
+		if got := streamHeldForLeadingBanner(tc.streamed, tc.emitted); got != tc.want {
+			t.Fatalf("streamHeldForLeadingBanner(%q, %d) = %v, want %v", tc.streamed, tc.emitted, got, tc.want)
+		}
+	}
+}
+
+func TestStreamCouldBeErrorBannerQuotaColon(t *testing.T) {
+	banner := "individual quota reached: please upgrade your subscription. resets in 1h."
+	if !agyErrorBanner("⚠ Individual quota reached: Please upgrade your subscription. Resets in 1h.") {
+		t.Fatal("classifier should accept the colon form")
+	}
+	if !streamCouldBeErrorBanner(banner) {
+		t.Fatal("stream guard must hold text the classifier accepts")
+	}
+	if streamCouldBeErrorBanner("individual quota reached is a dashboard metric") {
+		t.Fatal("ordinary prose should still stream")
+	}
+}
+
+func TestPrintModeMarksMissingAudioData(t *testing.T) {
+	req := chatCompletionRequest{Messages: []chatMessage{
+		{Role: "user", Content: json.RawMessage(`[{"type":"text","text":"keep this"},{"type":"input_audio","input_audio":{"data":"","format":"wav"}},{"type":"input_file","file_id":"f1"}]`)},
+	}}
+	prompt, refs, err := buildChatPromptTracked(req, "", t.TempDir())
+	defer releaseMediaRefs(refs)
+	if err != nil || len(refs) != 0 || !strings.Contains(prompt, "keep this") || strings.Count(prompt, "[Attachment unavailable]") != 1 {
+		t.Fatalf("missing audio should be marked unavailable and file IDs skipped: err=%v refs=%v prompt=%q", err, refs, prompt)
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -23,8 +26,9 @@ const (
 
 // useACP reports whether a request runs on the resident agy. Requests carrying a
 // conversation_id stay on print mode so conversations.go handles native resumes and handoffs.
+// Video also uses print mode. ACP can receive audio and documents as resource links.
 func useACP(cfg pluginConfig, opts agyOptions) bool {
-	return cfg.Mode == modeACP && strings.TrimSpace(opts.ConversationID) == ""
+	return cfg.Mode == modeACP && strings.TrimSpace(opts.ConversationID) == "" && !opts.HasVideo
 }
 
 // remoteFetchClientOverride lets tests inject an HTTP client without bypassing SSRF tests.
@@ -126,12 +130,19 @@ func newSSRFSafeHTTPClient() *http.Client {
 }
 
 func fetchRemoteAttachment(rawURL string, maxBytes int64) ([]byte, string, error) {
+	return fetchRemoteAttachmentContext(context.Background(), rawURL, maxBytes)
+}
+
+func fetchRemoteAttachmentContext(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
 	if _, err := validateRemoteURL(rawURL); err != nil {
 		return nil, "", err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), acpImageFetchTimeout)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, acpImageFetchTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -185,38 +196,197 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 	}
 }
 
-func buildACPBlocks(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig) ([]acpPromptBlock, []string, error) {
+func buildACPBlocks(p *acpPlan) ([]acpPromptBlock, []string, error) {
 	var attachments []acpPromptBlock
-	prompt, err := buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
+	var layout *replayLayout
+	if p.cfg.ACPHybridStaging && p.cfg.MaxPromptAction == promptActionStage && p.cfg.MaxPromptBytes > 0 && p.opts.ConversationID == "" && lastAssistantIndex(p.chatReq.Messages) >= 0 {
+		layout = new(replayLayout)
+	}
+	prompt, err := renderChatPrompt(p.chatReq, p.opts.ConversationID, p.cfg.Workdir, false, &attachments, nil, currentTurnStart(p.chatReq.Messages), layout)
 	if err != nil {
 		return nil, nil, err
 	}
-	if cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == promptActionError && len(prompt) > cfg.MaxPromptBytes {
-		releaseMediaRefs(mediaPathsFromBlocks(attachments))
-		log.Printf("cliproxy-antigravity: rejecting oversized acp prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
-		return nil, nil, promptTooLargeErrorWithContext(len(prompt), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools))
+	p.fullPromptBytes = len(prompt)
+	if limit := p.cfg.MaxPromptBytes; p.cfg.MaxPromptAction == promptActionTrim && limit > 0 && len(prompt) > limit && len(attachments) == 0 {
+		// Attachments are rendered once (a URL may be single-use), so those prompts stage instead.
+		trimmed, dropped, err := trimMiddleForACP(p.chatReq, p.opts, p.cfg, limit)
+		if err != nil {
+			return nil, nil, err
+		}
+		if dropped > 0 {
+			p.trimmed = true
+			log.Printf("cliproxy-antigravity: trimmed oversized acp prompt (%d -> %d bytes, max_prompt_bytes=%d, dropped %d of %d messages, tools=%d, model=%s)", len(prompt), len(trimmed), limit, dropped, len(p.chatReq.Messages), len(p.tools), p.opts.NativeModel)
+			prompt = trimmed
+		}
+		// When nothing can be dropped far enough, applyPromptLimit stages the untrimmed prompt below.
+	}
+	if layout != nil && len(attachments) == 0 && len(prompt) > p.cfg.MaxPromptBytes {
+		if p.cfg.ACPReferenceRepeatedResults {
+			prompt = layout.referenceDuplicates(prompt)
+		}
+		if len(prompt) > p.cfg.MaxPromptBytes {
+			if hybrid, ok := p.hybridHandoff(prompt, layout.boundaries); ok {
+				return []acpPromptBlock{{"type": "text", "text": hybrid}}, nil, nil
+			}
+		}
+	}
+	paths := mediaPathsFromBlocks(attachments)
+	if prompt, err = p.applyPromptLimit(prompt, len(p.chatReq.Messages), false, paths); err != nil {
+		releaseMediaRefs(paths)
+		return nil, nil, err
 	}
 	blocks := []acpPromptBlock{{"type": "text", "text": prompt}}
-	return append(blocks, attachments...), mediaPathsFromBlocks(attachments), nil
+	return append(blocks, attachments...), paths, nil
 }
 
-func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) (agyResult, error) {
+// trimMiddleForACP fits a full ACP prompt under limit by dropping the oldest messages after the
+// leading system/developer messages and the first user message (usually the task), and inserting one
+// note at the gap. The newest messages stay complete. It returns the trimmed prompt and the number of
+// dropped messages, or ("", 0) when no amount of dropping fits: the preserved head plus the newest
+// message alone is over the limit, and the caller stages the full prompt instead.
+func trimMiddleForACP(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig, limit int) (string, int, error) {
+	msgs := chatReq.Messages
+	turnStart := currentTurnStart(msgs)
+	head := 0
+	for head < len(msgs) && canonRole(msgs[head].Role) == "system" {
+		head++
+	}
+	if head < len(msgs) {
+		head++
+	}
+	droppable := len(msgs) - head - 1 // always keep the newest message
+	if droppable < 1 {
+		return "", 0, nil
+	}
+	build := func(drop int) (string, int, error) {
+		// Never start the kept tail on tool results whose tool call was dropped; drop them too.
+		for head+drop < len(msgs)-1 && canonRole(msgs[head+drop].Role) == "tool" {
+			drop++
+		}
+		note, err := json.Marshal(fmt.Sprintf("[%d earlier messages were omitted here to fit the agy input limit. The newest messages follow in full.]", drop))
+		if err != nil {
+			return "", 0, err
+		}
+		trimmed := chatReq
+		trimmed.Messages = append(append(append([]chatMessage(nil), msgs[:head]...), chatMessage{Role: "user", Content: note}), msgs[head+drop:]...)
+		// Keep the original media boundary even if trimming removes the assistant
+		// message that separated historical attachments from the current turn.
+		trimmedTurnStart := turnStart
+		if turnStart > head {
+			trimmedTurnStart = head + 1 + max(0, turnStart-head-drop)
+		}
+		var none []acpPromptBlock
+		text, err := renderChatPrompt(trimmed, opts.ConversationID, cfg.Workdir, false, &none, nil, trimmedTurnStart, nil)
+		return text, drop, err
+	}
+	// Binary search for the fewest dropped messages that fit.
+	best, bestDrop := "", 0
+	for lo, hi := 1, droppable; lo <= hi; {
+		mid := (lo + hi) / 2
+		text, dropped, err := build(mid)
+		if err != nil {
+			return "", 0, err
+		}
+		if len(text) <= limit {
+			best, bestDrop, hi = text, dropped, mid-1
+		} else {
+			lo = mid + 1
+		}
+	}
+	return best, bestDrop, nil
+}
+
+// executeNonStreamACP also returns the staged prompt size, which is zero for an inline prompt.
+func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) (agyResult, int, error) {
 	plan, err := planACP(req, opts, cfg)
 	if err != nil {
-		return agyResult{}, err
+		return agyResult{}, 0, err
 	}
-	defer plan.releaseMedia()
+	defer plan.release()
 
 	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
 	if err != nil {
-		return agyResult{}, err
+		return agyResult{ConversationID: result.ConversationID}, 0, err
 	}
-	toolCalls, isToolCall := parseToolCalls(result.Response, declaredTools(req.Payload))
+	toolCalls, isToolCall, err := decodeToolReply(result.Response, declaredTools(req.Payload))
+	if err != nil {
+		if conv != nil {
+			closeConvs([]*acpConv{conv})
+		}
+		return result, 0, err
+	}
+	applyPromptUsageFloor(&result.Usage, plan.usageFloorBytes(conv))
 	plan.retainConv(conv, result.Response, toolCalls, isToolCall)
-	return result, nil
+	return result, plan.stagedBytes, nil
 }
 
-// executeStreamACP mirrors executeStream's SSE framing, fed by ACP agent_message_chunk updates.
+// Hold only unresolved prefixes of known banners; ordinary warning-led
+// assistant output should start streaming as soon as it diverges. Leading
+// whitespace is held so a banner split after it is still seen at position 0.
+func streamHeldForLeadingBanner(streamed string, emittedLen int) bool {
+	if emittedLen != 0 {
+		return false
+	}
+	trimmed := strings.TrimLeftFunc(streamed, unicode.IsSpace)
+	if trimmed == "" || !utf8.FullRuneInString(trimmed) {
+		return true
+	}
+	rest, ok := strings.CutPrefix(trimmed, "⚠")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimLeftFunc(strings.TrimPrefix(rest, "\ufe0f"), unicode.IsSpace)
+	if !utf8.FullRuneInString(rest) {
+		return true
+	}
+	return streamCouldBeErrorBanner(strings.ToLower(rest))
+}
+
+// streamCouldBeErrorBanner reports whether the text after a leading ⚠ is still
+// compatible with a known banner. Once the wording diverges from every banner
+// starter, ordinary warning-led output can stream immediately instead of being
+// held until the turn completes.
+func streamCouldBeErrorBanner(lower string) bool {
+	if agyIdleBanner(lower, true) {
+		return true
+	}
+	// NOT_FOUND is classified only as an exact standalone banner, so release
+	// the hold as soon as non-space text follows it.
+	if strings.HasPrefix(agyNotFoundBanner, lower) {
+		return true
+	}
+	if after, ok := strings.CutPrefix(lower, agyNotFoundBanner); ok {
+		return strings.TrimSpace(after) == ""
+	}
+	for _, prefix := range [...]string{
+		"no capacity available for model ",
+		"our servers are experiencing high traffic",
+		"unavailable (code 503)",
+		agyLicensePrefix,
+		agyEligibilityPrefix,
+		agyTOsBannerPrefix,
+		agyWeeklyLimitPrefix,
+	} {
+		if strings.HasPrefix(prefix, lower) || strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	const quotaAnchor = "individual quota reached"
+	if strings.HasPrefix(quotaAnchor, lower) {
+		return true
+	}
+	if after, ok := strings.CutPrefix(lower, quotaAnchor); ok {
+		// Only the structured "reached. Please upgrade…" / "reached: … Resets
+		// in…" banner qualifies; "reached is a dashboard metric" is a normal
+		// answer and should stream.
+		after = strings.TrimLeft(after, " \t")
+		return after == "" || strings.ContainsAny(after[:1], ".-:,")
+	}
+	return false
+}
+
+// executeStreamACP mirrors executeStream's SSE framing, fed by ACP agent_message_chunk updates;
+// agent_thought_chunk updates stream as reasoning_content.
 func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions) {
 	streamID := req.StreamID
 	plan, err := planACP(req, opts, cfg)
@@ -224,17 +394,77 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		closePluginStream(streamID, err)
 		return
 	}
-	defer plan.releaseMedia()
+	defer plan.release()
 
 	out := newChatStream(req, "")
 	defer out.stopKeepalive()
-	keepaliveInterval := streamKeepaliveInterval(cfg)
+	search := startSearchTurn(req, cfg)
+	defer search.end()
+	out.reportSearch(search)
+	acpCtx, acpCancel := context.WithCancel(context.Background())
+	defer acpCancel()
+	startKeepalive := func() {
+		out.startKeepalive(streamKeepaliveInterval(cfg), func(error) { acpCancel() })
+	}
+	// The host stops considering other accounts after the first payload, even
+	// if it was just a role, an empty keepalive or an ACP reasoning update.
+	deferred := cfg.ACPDeferStreamStart
+	var thoughts strings.Builder
+	flushThoughts := func() error {
+		deferred = false
+		if thoughts.Len() == 0 {
+			return nil
+		}
+		err := out.emit(map[string]any{"reasoning_content": thoughts.String()}, nil, nil)
+		thoughts.Reset()
+		return err
+	}
 	var streamed strings.Builder
+	graceElapsed := false
+	releaseReasoning := func() error {
+		if !deferred || strings.TrimSpace(thoughts.String()) == "" || (streamed.Len() > 0 && streamHeldForLeadingBanner(streamed.String(), 0)) {
+			return nil
+		}
+		if err := flushThoughts(); err != nil {
+			return err
+		}
+		startKeepalive()
+		return nil
+	}
+	if deferred && cfg.ACPStreamGracePeriod > 0 {
+		opts.onStreamGrace = func() error { graceElapsed = true; return releaseReasoning() }
+	}
 	emittedLen := 0
 	isToolCallStream := false
 	toolDecisionPending := opts.HasTools
-	onDelta := func(delta string) error {
-		streamed.WriteString(delta)
+	onUpdate := func(u acpUpdate) error {
+		if !deferred && cfg.ACPFirstResponseTimeout > 0 && !out.hasSent() {
+			if strings.TrimSpace(u.Text) == "" {
+				if u.Kind == "agent_message_chunk" {
+					streamed.WriteString(u.Text)
+				}
+				return nil
+			}
+			startKeepalive()
+		}
+		if u.Kind == "agent_thought_chunk" {
+			if deferred {
+				const maxDeferredThoughtBytes = 64 << 10
+				if len(u.Text) <= maxDeferredThoughtBytes-thoughts.Len() {
+					thoughts.WriteString(u.Text)
+					if graceElapsed {
+						return releaseReasoning()
+					}
+					return nil
+				}
+				if err := flushThoughts(); err != nil {
+					return err
+				}
+				startKeepalive()
+			}
+			return out.emit(map[string]any{"reasoning_content": u.Text}, nil, nil)
+		}
+		streamed.WriteString(u.Text)
 		if toolDecisionPending {
 			switch toolCallPrefixState(streamed.String()) {
 			case toolPrefixMatch:
@@ -248,21 +478,37 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 			return nil
 		}
 		pending := streamed.String()[emittedLen:]
+		if streamHeldForLeadingBanner(streamed.String(), emittedLen) {
+			// Hold leading whitespace and a leading ⚠ banner: upstream failures
+			// are surfaced as an assistant message by agy and must not be
+			// emitted as success.
+			return nil
+		}
+		if deferred {
+			if err := flushThoughts(); err != nil {
+				return err
+			}
+			startKeepalive()
+		}
 		emittedLen = streamed.Len()
 		return out.emit(map[string]any{"content": pending}, nil, nil)
 	}
 
-	acpCtx, acpCancel := context.WithCancel(context.Background())
-	defer acpCancel()
+	plan.canRepair = func() bool { return emittedLen == 0 }
 	result, conv, err := runACP(
 		acpCtx,
 		cfg,
 		opts,
 		plan,
-		onDelta,
-		func() { out.startKeepalive(keepaliveInterval, func(error) { acpCancel() }) },
+		onUpdate,
+		func() {
+			if !deferred {
+				startKeepalive()
+			}
+		},
 		func() bool { return !out.hasSent() },
 	)
+	search.setConversation(result.ConversationID)
 	out.stopKeepalive()
 	if kErr := out.keepaliveFailure(); kErr != nil {
 		if conv != nil {
@@ -280,12 +526,34 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	}
 
 	fullResponse := nonEmpty(result.Response, streamed.String())
-	toolCalls, isToolCall := parseToolCalls(fullResponse, declaredTools(req.Payload))
-	isToolCall = isToolCall && opts.HasTools
+	var toolCalls []openAIToolCall
+	var isToolCall bool
+	if opts.HasTools && emittedLen == 0 {
+		var toolErr error
+		toolCalls, isToolCall, toolErr = decodeToolReply(fullResponse, declaredTools(req.Payload))
+		if toolErr != nil {
+			if conv != nil {
+				closeConvs([]*acpConv{conv})
+			}
+			out.closeError(toolErr)
+			return
+		}
+	}
+	applyPromptUsageFloor(&result.Usage, plan.usageFloorBytes(conv))
 	plan.retainConv(conv, fullResponse, toolCalls, isToolCall)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
-		out.closeError(emptyResponseError())
+		if plan.stagedBytes > 0 {
+			out.closeError(emptyResponseErrorForStaged(plan.stagedBytes))
+		} else {
+			out.closeError(emptyResponseError())
+		}
 		return
+	}
+	if deferred {
+		if err := flushThoughts(); err != nil {
+			out.closeError(err)
+			return
+		}
 	}
 	if isToolCall {
 		if err := out.emit(map[string]any{"tool_calls": toolCalls}, nil, nil); err != nil {
@@ -307,8 +575,13 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 
-	if streamed.Len() > emittedLen {
-		if err := out.emit(map[string]any{"content": streamed.String()[emittedLen:]}, nil, nil); err != nil {
+	// An empty turn can be replaced by a buffered same-session continuation.
+	answer := streamed.String()
+	if emittedLen == 0 && strings.TrimSpace(answer) == "" {
+		answer = result.Response
+	}
+	if len(answer) > emittedLen {
+		if err := out.emit(map[string]any{"content": answer[emittedLen:]}, nil, nil); err != nil {
 			out.closeError(err)
 			return
 		}
@@ -352,9 +625,10 @@ func discoverModelsACP(cfg pluginConfig) ([]modelInfo, map[string]string, error)
 			temp.shutdown(errors.New("discovery finished"))
 		}()
 		c = temp
+		c.busy.Add(1) // temp residents are not pooled; keep the same usage contract
 	}
-	c.busy.Add(1)
-	defer c.busy.Add(-1)
+	// livePooledACP and acquireACP return an already-reserved worker.
+	defer func() { c.busy.Add(-1); trimACPAfterWork() }()
 	ctx, cancel := context.WithTimeout(context.Background(), acpDiscoverTimeout)
 	defer cancel()
 	cwd := resolveSessionWorkdir(cfg.Workdir)
