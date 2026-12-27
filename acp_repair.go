@@ -165,17 +165,13 @@ func escapeJSXSpace(value string) (string, bool) {
 func repairJSXReply(response string, tools []json.RawMessage) (string, int) {
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
-		body, ok := strings.CutPrefix(text, wrapper.open)
+		rest, ok := strings.CutPrefix(text, wrapper.open)
 		if !ok {
 			continue
 		}
-		body, ok = splitToolCallWrapperBody(body, wrapper.close)
-		if !ok {
-			break
-		}
-		body = strings.TrimSpace(body)
 		var fixes []parameterFix
-		if calls, _ := parseInvokes(body, tools, toolNamesFromSpecs(tools), &fixes); len(calls) == 0 || len(fixes) == 0 {
+		body, calls, ok := splitToolCallWrapperBody(rest, wrapper.close, tools, &fixes)
+		if !ok || len(calls) == 0 || len(fixes) == 0 {
 			break
 		}
 		var b strings.Builder

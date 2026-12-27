@@ -915,14 +915,22 @@ func isTrailingToolDividerLine(trimmed string) bool {
 	return true
 }
 
-func splitToolCallWrapperBody(rest, closeTag string) (string, bool) {
-	if body, complete := strings.CutSuffix(rest, closeTag); complete {
-		return body, true
+func matchWrapperClose(rest string, lastInvokeEnd, afterWS int, closeTag string) (int, bool) {
+	if strings.HasPrefix(closeTag, "\n") {
+		if afterWS > lastInvokeEnd && rest[afterWS-1] == '\n' && strings.HasPrefix(rest[afterWS:], closeTag[1:]) {
+			return afterWS - 1, true
+		}
+		return 0, false
 	}
-	if end := strings.LastIndex(rest, closeTag); end >= 0 && !simulatedToolTurn(rest[end+len(closeTag):]) {
-		return rest[:end], true
+	if strings.HasPrefix(rest[afterWS:], closeTag) {
+		return afterWS, true
 	}
-	return "", false
+	return 0, false
+}
+
+func splitToolCallWrapperBody(rest, closeTag string, tools []json.RawMessage, fixes *[]parameterFix) (string, []openAIToolCall, bool) {
+	calls, body, _ := parseWrapperInvokes(rest, closeTag, tools, toolNamesFromSpecs(tools), fixes, nil)
+	return body, calls, len(calls) > 0
 }
 
 func parseToolCallsWithDetail(response string, tools []json.RawMessage, names []string) ([]openAIToolCall, toolCallRejection) {
@@ -932,31 +940,10 @@ func parseToolCallsWithDetail(response string, tools []json.RawMessage, names []
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
-			var firstRej *toolCallRejection
-			for searchEnd := len(rest); ; {
-				end := strings.LastIndex(rest[:searchEnd], wrapper.close)
-				if end < 0 {
-					break
-				}
-				var rej toolCallRejection
-				calls, reason := parseInvokesDetail(rest[:end], tools, names, nil, &rej)
-				rej.Reason = reason
-				if len(calls) > 0 {
-					if simulatedToolTurn(rest[end+len(wrapper.close):]) {
-						return nil, toolCallRejection{Reason: "simulated_tool_turn"}
-					}
-					return calls, rej
-				}
-				if firstRej == nil {
-					copyRej := rej
-					firstRej = &copyRej
-				}
-				searchEnd = end
-			}
-			if firstRej != nil {
-				return nil, *firstRej
-			}
-			return nil, toolCallRejection{Reason: "unclosed_wrapper"}
+			var rej toolCallRejection
+			calls, _, reason := parseWrapperInvokes(rest, wrapper.close, tools, names, nil, &rej)
+			rej.Reason = reason
+			return calls, rej
 		}
 	}
 	return nil, toolCallRejection{}
@@ -1065,16 +1052,12 @@ func nextToolDelimiter(text, delimiter string, start int, cursor *int) int {
 	return *cursor
 }
 
-func parseInvokes(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix) ([]openAIToolCall, string) {
-	return parseInvokesDetail(body, tools, names, fixes, nil)
-}
-
-func parseInvokesDetail(body string, tools []json.RawMessage, names []string, fixes *[]parameterFix, detail *toolCallRejection) ([]openAIToolCall, string) {
-	fail := func(reason, toolName, paramName, expected string) ([]openAIToolCall, string) {
+func parseWrapperInvokes(rest, closeTag string, tools []json.RawMessage, names []string, fixes *[]parameterFix, detail *toolCallRejection) ([]openAIToolCall, string, string) {
+	fail := func(reason, toolName, paramName, expected string) ([]openAIToolCall, string, string) {
 		if detail != nil {
 			*detail = toolCallRejection{Reason: reason, Tool: toolName, Param: paramName, Expected: expected}
 		}
-		return nil, reason
+		return nil, "", reason
 	}
 	propertiesByTool := map[string]map[string]json.RawMessage{}
 	for _, raw := range tools {
@@ -1088,19 +1071,40 @@ func parseInvokesDetail(body string, tools []json.RawMessage, names []string, fi
 		propertiesByTool[tool.Function.Name] = tool.Function.Parameters.Properties
 	}
 	// Keep body a suffix of text so its length gives its absolute offset.
-	body = strings.TrimSpace(body)
-	text := body
+	text := rest
+	if closeTag == "" {
+		text = strings.TrimSpace(text)
+	}
+	body := strings.TrimLeftFunc(text, unicode.IsSpace)
 	nextParamClose, nextParamOpen, nextInvokeClose := -1, -1, -1
 	var calls []openAIToolCall
-	for ; body != ""; body = strings.TrimLeftFunc(body, unicode.IsSpace) {
+	lastInvokeEnd := 0
+	for {
+		afterWS := len(text) - len(body)
+		if closeTag != "" {
+			if closePos, ok := matchWrapperClose(text, lastInvokeEnd, afterWS, closeTag); ok {
+				if len(calls) == 0 {
+					return fail("empty_block", "", "", "")
+				}
+				if simulatedToolTurn(text[closePos+len(closeTag):]) {
+					return fail("simulated_tool_turn", "", "", "")
+				}
+				return calls, text[:lastInvokeEnd], ""
+			}
+		} else if body == "" {
+			break
+		}
+		if body == "" {
+			return fail("unclosed_wrapper", "", "", "")
+		}
 		m := invokePattern.FindStringSubmatch(body)
 		if m == nil {
-			return nil, "invalid_invoke"
+			return fail("invalid_invoke", "", "", "")
 		}
 		body = strings.TrimLeftFunc(body[len(m[0]):], unicode.IsSpace)
 		name := resolveToolName(m[1], names)
 		if !slices.Contains(names, name) {
-			return nil, "unknown_tool"
+			return fail("unknown_tool", "", "", "")
 		}
 		args := map[string]any{}
 		for !strings.HasPrefix(body, "</invoke>") {
@@ -1199,14 +1203,16 @@ func parseInvokesDetail(body string, tools []json.RawMessage, names []string, fi
 			}
 		}
 		body = body[len("</invoke>"):]
+		lastInvokeEnd = len(text) - len(body)
+		body = strings.TrimLeftFunc(body, unicode.IsSpace)
 		raw, _ := json.Marshal(args)
 		i := len(calls)
 		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
 	}
 	if len(calls) == 0 {
-		return nil, "empty_block"
+		return fail("empty_block", "", "", "")
 	}
-	return calls, ""
+	return calls, text[:lastInvokeEnd], ""
 }
 
 // Trim a single formatting line break at each edge, leaving other whitespace intact.

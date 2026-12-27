@@ -74,7 +74,7 @@ func TestJSXRepairBoundaries(t *testing.T) {
 	if _, n := repairJSXReply(msg, tools); n != 0 {
 		t.Fatal("wrong container")
 	}
-	for _, suffix := range []string{"\n---", " extra"} {
+	for _, suffix := range []string{"\n---", " extra", "\nNote: always end with </function_calls>."} {
 		fixed, n = repairJSXReply(badJSX+suffix, tools)
 		if n != 1 || fixed != goodJSX {
 			t.Fatalf("expected repair with trailing suffix %q, got n=%d fixed=%q", suffix, n, fixed)

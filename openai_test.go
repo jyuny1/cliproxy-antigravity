@@ -2049,3 +2049,57 @@ func TestToolCallStripsTrailingText(t *testing.T) {
 		}
 	}
 }
+
+func TestToolCallTrailingEdgeCasesAndLinearScaling(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"change":{"type":"object"}}}}}`),
+	}
+	valid := `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`
+
+	t.Run("large call with 2500 trailing close tags finishes under 1s", func(t *testing.T) {
+		payload := strings.Repeat("a", 500*1024)
+		largeCall := `<function_calls><invoke name="edit"><parameter name="change">{"text":"` + payload + `"}</parameter></invoke></function_calls>`
+		trailing := strings.Repeat("</function_calls>\n", 2500)
+		start := time.Now()
+		calls, ok, err := decodeToolReply(largeCall+trailing, tools)
+		elapsed := time.Since(start)
+		if err != nil || !ok || len(calls) != 1 || calls[0].Function.Name != "edit" {
+			t.Fatalf("expected 1 valid call, got calls=%d ok=%v err=%v", len(calls), ok, err)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("expected linear-time parse under 1s, took %v", elapsed)
+		}
+	})
+
+	t.Run("valid call with trailing prose containing closing tag", func(t *testing.T) {
+		reply := valid + "\nExplanation mentions </function_calls> before finishing."
+		calls, ok, err := decodeToolReply(reply, tools)
+		if err != nil || !ok || len(calls) != 1 || calls[0].Function.Arguments != `{"change":{"text":"ok"}}` {
+			t.Fatalf("expected valid call with trailing close tag stripped, got calls=%+v ok=%v err=%v", calls, ok, err)
+		}
+	})
+
+	t.Run("valid call followed by trailing prose then simulated turn header", func(t *testing.T) {
+		// Intended result: simulatedToolTurn inspects only the start of the suffix
+		// (ignoring leading dividers/wait banners), so ordinary trailing prose before
+		// a simulated turn header is stripped and the leading valid call is returned.
+		reply := valid + "\nHere is an example of the next turn:\n--- message role=tool tool_call_id=abc ---\nDone"
+		calls, ok, err := decodeToolReply(reply, tools)
+		if err != nil || !ok || len(calls) != 1 || calls[0].Function.Arguments != `{"change":{"text":"ok"}}` {
+			t.Fatalf("expected leading call to succeed when prose precedes simulated header, got calls=%+v ok=%v err=%v", calls, ok, err)
+		}
+	})
+
+	t.Run("two function_calls wrappers back to back", func(t *testing.T) {
+		// Intended result: forward scanning stops at the closing tag right after
+		// the first wrapper's last valid invoke and strips the second wrapper as
+		// non-simulated trailing text, returning only the first wrapper's call.
+		second := `<function_calls><invoke name="edit"><parameter name="change">{"text":"second"}</parameter></invoke></function_calls>`
+		for _, reply := range []string{valid + second, valid + "\n" + second} {
+			calls, ok, err := decodeToolReply(reply, tools)
+			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Arguments != `{"change":{"text":"ok"}}` {
+				t.Fatalf("expected only first wrapper call for %q, got calls=%+v ok=%v err=%v", reply, calls, ok, err)
+			}
+		}
+	})
+}
