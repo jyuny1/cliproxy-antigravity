@@ -1122,7 +1122,8 @@ func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 	}
 	const wrapper = `<function_calls><invoke name="sample"></invoke></function_calls>`
 	const prefix = `<function_calls>`
-	const rejected = wrapper + "\nA plain note."
+	const withNote = wrapper + "\nA plain note."
+	const withChineseNote = wrapper + "\n连同前面建立的 Design System，現在準備繪製 Detail Views。"
 	const parameter = `<function_calls><invoke name="sample"><parameter name="label">`
 	const parameterEnd = `</parameter></invoke></function_calls>`
 	const toolPayload = `{"tools":[{"type":"function","function":{"name":"sample","parameters":{"properties":{"label":{"type":"string"}}}}},` + typedEditTool + `]}`
@@ -1144,7 +1145,10 @@ func TestExecuteStreamReconcilesTerminalResponse(t *testing.T) {
 		{name: "blank final falls back to delta call", delta: wrapper, final: " \n", calls: 1},
 		{name: "blank final falls back to sent prose", delta: "A plain note.", final: " \n", content: "A plain note."},
 		{name: "held wrapper followed by simulated result", delta: wrapper, final: wrapper + echoSuffix, errCode: "invalid_tool_call"},
-		{name: "held wrapper rejected by final suffix", delta: wrapper, final: rejected, content: rejected},
+		{name: "held wrapper strips final trailing prose", delta: wrapper, final: withNote, calls: 1},
+		{name: "held wrapper with chinese trailing prose", delta: withChineseNote, final: withChineseNote, calls: 1},
+		{name: "held wrapper trims trailing space after prose", delta: withNote + "\n", final: withNote, calls: 1},
+		{name: "malformed held wrapper with trailing prose", delta: prefix, final: malformedEditCall + "\nA plain note.", errCode: "invalid_tool_call"},
 		{name: "held prefix replaced by terminal text", delta: prefix, final: "A plain note.", content: "A plain note."},
 		{name: "sent prose extended by final suffix", delta: "A plain", final: "A plain note.", content: "A plain note."},
 		{name: "sent prose not repeated", delta: "A plain note.", final: "A plain note.", content: "A plain note."},
@@ -1337,7 +1341,6 @@ func TestParseToolCallsWrapperValidation(t *testing.T) {
 		"unclosed fence":          "```tool_calls\n" + invoke,
 		"inline fence opening":    "```tool_calls" + invoke + "\n```",
 		"inline fence closing":    "```tool_calls\n" + invoke + "```",
-		"text after wrapper":      opening + invoke + closing + " Example text",
 		"incomplete second call":  opening + invoke + `<invoke name="sample">` + closing,
 		"unknown second tool":     opening + invoke + `<invoke name="other"></invoke>` + closing,
 		"malformed parameter":     opening + invoke + `<invoke name="sample"><parameter name="label">note </parameter> more text</parameter></invoke>` + closing,
@@ -1935,15 +1938,15 @@ func TestToolCallTrailingDivider(t *testing.T) {
 		})
 	}
 
-	for _, prose := range []string{
+	for _, reply := range []string{
 		valid + "\n---\nSome note",
 		valid + "\nSome note",
 		valid + "\n-*-\nNote",
 		valid + "\n--- note",
 		valid + "\n--",
 	} {
-		if calls, ok, err := decodeToolReply(prose, tools); ok || len(calls) != 0 || err != nil {
-			t.Fatalf("expected plain text for %q, got calls=%d ok=%v err=%v", prose, len(calls), ok, err)
+		if calls, ok, err := decodeToolReply(reply, tools); !ok || len(calls) != 1 || err != nil {
+			t.Fatalf("expected valid call for %q, got calls=%d ok=%v err=%v", reply, len(calls), ok, err)
 		}
 	}
 }
@@ -1982,10 +1985,64 @@ func TestToolCallTrailingWaitBanner(t *testing.T) {
 		t.Fatalf("expected valid fenced call with wait banner, got calls=%d ok=%v err=%v", len(calls), ok, err)
 	}
 
-	for _, prose := range []string{
+	for _, reply := range []string{
 		valid + "\nStopping here.",
 		valid + "\nThe client application will execute the tool call(s) and return the result in the next turn.",
 		valid + "\n--- Waiting for client tool result ---\nHere is a regular explanation to the user.",
+	} {
+		if calls, ok, err := decodeToolReply(reply, tools); !ok || len(calls) != 1 || err != nil {
+			t.Fatalf("expected valid call for %q, got calls=%d ok=%v err=%v", reply, len(calls), ok, err)
+		}
+	}
+}
+
+func TestToolCallStripsTrailingText(t *testing.T) {
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"change":{"type":"object"}}}}}`),
+	}
+	valid := `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`
+	fenced := "```tool_calls\n<invoke name=\"edit\"><parameter name=\"change\">{\"text\":\"ok\"}</parameter></invoke>\n```"
+	fencedCRLF := "```tool_calls\r\n<invoke name=\"edit\"><parameter name=\"change\">{\"text\":\"ok\"}</parameter></invoke>\r\n```"
+
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{name: "chinese trailing text", reply: valid + "\n连同前面建立的 Design System，現在準備繪製 Detail Views。"},
+		{name: "same line trailing text", reply: valid + " Example text"},
+		{name: "multi-line trailing notes", reply: valid + "\n\nNext steps:\n- Check layout\n- Verify colors\n"},
+		{name: "trailing note with closing tag mention", reply: valid + "\nNote: always end with </function_calls>."},
+		{name: "fenced tool_calls with trailing prose", reply: fenced + "\nRunning the edit now.\nPlease wait."},
+		{name: "fenced tool_calls crlf with trailing prose", reply: fencedCRLF + "\r\n连同前面建立的 Design System，現在準備繪製 Detail Views。"},
+		{name: "fenced tool_calls with trailing code block", reply: fenced + "\nNext snippet:\n```json\n{\"ok\":true}\n```"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(tc.reply, tools)
+			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Name != "edit" || calls[0].Function.Arguments != `{"change":{"text":"ok"}}` {
+				t.Fatalf("expected stripped valid call, got calls=%+v ok=%v err=%v", calls, ok, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		reply string
+	}{
+		{name: "malformed xml call with trailing prose", reply: malformedEditCall + "\n连同前面建立的 Design System，現在準備繪製 Detail Views。"},
+		{name: "malformed fenced call with trailing prose", reply: "```tool_calls\n<invoke name=\"edit\"><parameter name=\"change\">{bad}</parameter></invoke>\n```\nHere is what I tried to edit."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok, err := decodeToolReply(tc.reply, tools)
+			if ok || len(calls) != 0 || err == nil || asPluginError(err).Code != "invalid_tool_call" {
+				t.Fatalf("expected invalid_tool_call rejection, got calls=%d ok=%v err=%v", len(calls), ok, err)
+			}
+		})
+	}
+
+	for _, prose := range []string{
+		"Here is the call:\n" + valid + "\nSome note.",
+		"<function_calls>\nExample markup\n</function_calls>\nTrailing note.",
+		"```tool_calls\n{\"name\":\"edit\",\"arguments\":{}}\n```\nTrailing note.",
 	} {
 		if calls, ok, err := decodeToolReply(prose, tools); ok || len(calls) != 0 || err != nil {
 			t.Fatalf("expected plain text for %q, got calls=%d ok=%v err=%v", prose, len(calls), ok, err)

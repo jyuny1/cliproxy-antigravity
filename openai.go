@@ -915,44 +915,11 @@ func isTrailingToolDividerLine(trimmed string) bool {
 	return true
 }
 
-// isTrailingToolTrailer reports whether suffix contains only whitespace,
-// Markdown horizontal-rule divider lines (3+ identical '-', '*', '_', or '='),
-// or a bridge-style waiting-for-tool-result status banner optionally followed
-// by short boilerplate waiting/stopping lines.
-func isTrailingToolTrailer(suffix string) bool {
-	nonEmpty := 0
-	hasBanner := false
-	hasNote := false
-	for _, line := range strings.Split(suffix, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		nonEmpty++
-		if isTrailingToolDividerLine(trimmed) {
-			continue
-		}
-		if trailingToolWaitBanner.MatchString(trimmed) {
-			hasBanner = true
-			continue
-		}
-		if trailingToolWaitNote.MatchString(trimmed) {
-			hasNote = true
-			continue
-		}
-		return false
-	}
-	if hasNote && !hasBanner {
-		return false
-	}
-	return !hasBanner || nonEmpty <= 6
-}
-
 func splitToolCallWrapperBody(rest, closeTag string) (string, bool) {
 	if body, complete := strings.CutSuffix(rest, closeTag); complete {
 		return body, true
 	}
-	if end := strings.LastIndex(rest, closeTag); end >= 0 && isTrailingToolTrailer(rest[end+len(closeTag):]) {
+	if end := strings.LastIndex(rest, closeTag); end >= 0 && !simulatedToolTurn(rest[end+len(closeTag):]) {
 		return rest[:end], true
 	}
 	return "", false
@@ -965,11 +932,29 @@ func parseToolCallsWithDetail(response string, tools []json.RawMessage, names []
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
 		if rest, leading := strings.CutPrefix(text, wrapper.open); leading {
-			if body, complete := splitToolCallWrapperBody(rest, wrapper.close); complete {
+			var firstRej *toolCallRejection
+			for searchEnd := len(rest); ; {
+				end := strings.LastIndex(rest[:searchEnd], wrapper.close)
+				if end < 0 {
+					break
+				}
 				var rej toolCallRejection
-				calls, reason := parseInvokesDetail(body, tools, names, nil, &rej)
+				calls, reason := parseInvokesDetail(rest[:end], tools, names, nil, &rej)
 				rej.Reason = reason
-				return calls, rej
+				if len(calls) > 0 {
+					if simulatedToolTurn(rest[end+len(wrapper.close):]) {
+						return nil, toolCallRejection{Reason: "simulated_tool_turn"}
+					}
+					return calls, rej
+				}
+				if firstRej == nil {
+					copyRej := rej
+					firstRej = &copyRej
+				}
+				searchEnd = end
+			}
+			if firstRej != nil {
+				return nil, *firstRej
 			}
 			return nil, toolCallRejection{Reason: "unclosed_wrapper"}
 		}
@@ -1044,15 +1029,6 @@ func decodeToolReplyDetail(response string, tools []json.RawMessage, rejection *
 	text := strings.TrimSpace(response)
 	for _, wrapper := range toolCallWrappers {
 		if body, leading := strings.CutPrefix(text, wrapper.open); leading {
-			// A closed example followed by prose still belongs in the text channel.
-			if end := strings.LastIndex(body, wrapper.close); end >= 0 && end+len(wrapper.close) < len(body) {
-				if _, example := parseToolCalls(text[:len(wrapper.open)+end+len(wrapper.close)], tools); example {
-					if !simulatedToolTurn(body[end+len(wrapper.close):]) {
-						return nil, false, nil
-					}
-					detail = toolCallRejection{Reason: "simulated_tool_turn"}
-				}
-			}
 			body = strings.TrimSpace(body)
 			if rest, invoke := strings.CutPrefix(body, "<invoke"); invoke &&
 				(rest == "" || strings.HasPrefix(rest, ">") || strings.TrimLeftFunc(rest, unicode.IsSpace) != rest) {

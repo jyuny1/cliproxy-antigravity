@@ -275,6 +275,38 @@ func TestACPDeferredStreamStart(t *testing.T) {
 	}
 }
 
+func TestACPToolCallStripsTrailingText(t *testing.T) {
+	useTempModelCache(t)
+	valid := `<function_calls><invoke name="edit"><parameter name="change">{"text":"ok"}</parameter></invoke></function_calls>`
+	reply, err := json.Marshal(valid + "\n连同前面建立的 Design System，現在準備繪製 Detail Views。")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACP_TEST_REPLY_JSON", string(reply))
+	cfg, _, _, _ := setupFakeACP(t)
+	cfg.AccountHome = t.TempDir()
+	signInAccount(t, cfg.AccountHome, "acp@example.com")
+	req := rpcExecutorRequest{
+		StreamID: "s-trailing-tool-text",
+		Payload:  []byte(`{"messages":[{"role":"user","content":"edit this"}],"tools":[` + typedEditTool + `]}`),
+	}
+	opts := agyOptions{HasTools: true}
+	if res, _, err := executeNonStreamACP(req, cfg, opts); err != nil || !strings.HasPrefix(res.Response, valid) {
+		t.Fatalf("non-stream failed: err=%v resp=%q", err, res.Response)
+	}
+	prevEmit, prevClose := chatStreamEmitChunk, chatStreamClose
+	t.Cleanup(func() { chatStreamEmitChunk, chatStreamClose = prevEmit, prevClose })
+	var stream strings.Builder
+	chatStreamEmitChunk = func(_ string, raw []byte) error { stream.Write(raw); return nil }
+	var closeErr error
+	chatStreamClose = func(_ string, err error) { closeErr = err }
+	executeStreamACP(req, cfg, opts)
+	text := stream.String()
+	if closeErr != nil || !strings.Contains(text, `"tool_calls":[`) || !strings.Contains(text, `"finish_reason":"tool_calls"`) || strings.Contains(text, "Detail Views") {
+		t.Fatalf("unexpected ACP stream output: err=%v stream=%q", closeErr, text)
+	}
+}
+
 func TestMalformedToolCallACP(t *testing.T) {
 	useTempModelCache(t)
 	reply, err := json.Marshal(malformedEditCall)

@@ -60,7 +60,7 @@ func TestACPLocalRepair(t *testing.T) {
 
 func TestJSXRepairBoundaries(t *testing.T) {
 	tools := []json.RawMessage{json.RawMessage(typedEditTool)}
-	for _, unsafe := range []string{goodJSX, malformedEditCall, strings.Replace(badJSX, "change", "unknown", 1), strings.Replace(badJSX, "</parameter>", "", 1), strings.Replace(badJSX, "</invoke>", `<parameter name="change">{}</parameter></invoke>`, 1), badJSX + " extra", strings.Replace(badJSX, "C\"}", "C\",}", 1)} {
+	for _, unsafe := range []string{goodJSX, malformedEditCall, strings.Replace(badJSX, "change", "unknown", 1), strings.Replace(badJSX, "</parameter>", "", 1), strings.Replace(badJSX, "</invoke>", `<parameter name="change">{}</parameter></invoke>`, 1), badJSX + echoSuffix, strings.Replace(badJSX, "C\"}", "C\",}", 1)} {
 		if _, n := repairJSXReply(unsafe, tools); n != 0 {
 			t.Fatal("unsafe or unnecessary repair")
 		}
@@ -74,9 +74,11 @@ func TestJSXRepairBoundaries(t *testing.T) {
 	if _, n := repairJSXReply(msg, tools); n != 0 {
 		t.Fatal("wrong container")
 	}
-	fixed, n = repairJSXReply(badJSX+"\n---", tools)
-	if n != 1 || fixed != goodJSX {
-		t.Fatalf("expected repair with trailing divider, got n=%d fixed=%q", n, fixed)
+	for _, suffix := range []string{"\n---", " extra"} {
+		fixed, n = repairJSXReply(badJSX+suffix, tools)
+		if n != 1 || fixed != goodJSX {
+			t.Fatalf("expected repair with trailing suffix %q, got n=%d fixed=%q", suffix, n, fixed)
+		}
 	}
 }
 
