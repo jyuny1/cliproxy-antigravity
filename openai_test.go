@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func testChatPrompt(t *testing.T, payload []byte, nativeID, workdir string) (string, error) {
@@ -787,6 +789,62 @@ func TestWritePromptFileSweepSkipsActiveTurns(t *testing.T) {
 	removeStagedPrompt(next)
 	if entries, _ := os.ReadDir(promptStagingDir()); len(entries) != 0 {
 		t.Fatalf("staging root not empty: %v", entries)
+	}
+}
+
+func TestSanitizeStagedPrompt(t *testing.T) {
+	clean := "line1\t中文\r\nline2 🚀\n"
+	got, replaced := sanitizeStagedPrompt(clean)
+	if replaced != 0 || got != clean {
+		t.Fatalf("clean prompt altered: replaced=%d got=%q want=%q", replaced, got, clean)
+	}
+
+	dirty := "head\x00mid\x07\x0b\x0c\x1b[31mred\x7f\xff\xfe\n\t\r\ntail中文"
+	got, replaced = sanitizeStagedPrompt(dirty)
+	want := "head mid    [31mred \uFFFD\uFFFD\n\t\r\ntail中文"
+	if got != want {
+		t.Fatalf("sanitizeStagedPrompt() = %q, want %q", got, want)
+	}
+	if replaced != 8 {
+		t.Fatalf("sanitizeStagedPrompt() replaced = %d, want 8", replaced)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("sanitized output is not valid UTF-8: %q", got)
+	}
+	if strings.ContainsRune(got, 0) {
+		t.Fatalf("sanitized output still contains NUL")
+	}
+	// Must be idempotent.
+	got2, replaced2 := sanitizeStagedPrompt(got)
+	if replaced2 != 0 || got2 != got {
+		t.Fatalf("sanitizeStagedPrompt not idempotent: replaced=%d got=%q", replaced2, got2)
+	}
+}
+
+func TestWritePromptFileSanitizesBinaryBytes(t *testing.T) {
+	useTempStagingDir(t)
+	payload := strings.Repeat("valid ascii header\n", 40) + "bad\x00\x1b\xfftail\n"
+	path, err := writePromptFile(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeStagedPrompt(path)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.Valid(data) {
+		t.Fatalf("staged prompt file is not valid UTF-8")
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		t.Fatalf("staged prompt file contains NUL byte")
+	}
+	if gotMIME := http.DetectContentType(data); gotMIME != "text/plain; charset=utf-8" {
+		t.Fatalf("DetectContentType = %q, want text/plain; charset=utf-8", gotMIME)
+	}
+	if !strings.HasSuffix(string(data), "bad  \uFFFDtail\n") {
+		t.Fatalf("unexpected sanitized tail: %q", string(data[len(data)-20:]))
 	}
 }
 

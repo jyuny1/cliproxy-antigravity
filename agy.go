@@ -1830,11 +1830,14 @@ func prepareAgyExecutionWithOptions(req rpcExecutorRequest, discover, applyPromp
 		}
 		// Reuse the rendered message body and its held attachments instead of
 		// downloading or staging them again to change the preamble.
-		staged := withStagedPreamble(prompt)
+		staged, sanitized := sanitizeStagedPrompt(withStagedPreamble(prompt))
 		path, writeErr := writePromptFile(staged)
 		if writeErr != nil {
 			releaseMediaRefs(mediaRefs)
 			return agyExecution{}, pError("prompt_staging_failed", "failed to stage the oversized prompt: "+writeErr.Error(), http.StatusInternalServerError)
+		}
+		if sanitized > 0 {
+			log.Printf("cliproxy-antigravity: sanitized %d binary/control byte(s) in staged prompt (model=%s)", sanitized, opts.NativeModel)
 		}
 		log.Printf("cliproxy-antigravity: staged oversized prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(staged), cfg.MaxPromptBytes, len(chatReq.Messages), len(chatReq.Tools), opts.NativeModel)
 		run.prompt = fileHandoffPromptFor(path, staged, len(chatReq.Tools) > 0, mediaRefs...)

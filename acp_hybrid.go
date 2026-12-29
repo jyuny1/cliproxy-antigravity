@@ -17,7 +17,7 @@ func (p *acpPlan) hybridHandoff(prompt string, boundaries []int) (string, bool) 
 		if cut > limit-4096 {
 			continue
 		}
-		tail := staged[cut:]
+		tail, sanitized := sanitizeStagedPrompt(staged[cut:])
 		path, err := writePromptFile(tail)
 		if err != nil {
 			return "", false
@@ -35,6 +35,9 @@ func (p *acpPlan) hybridHandoff(prompt string, boundaries []int) (string, bool) 
 		}
 		p.staged = append(p.staged, path)
 		p.stagedBytes = len(tail)
+		if sanitized > 0 {
+			log.Printf("cliproxy-antigravity: sanitized %d binary/control byte(s) in hybrid staged prompt (model=%s)", sanitized, p.opts.NativeModel)
+		}
 		log.Printf("cliproxy-antigravity: hybrid ACP replay (total_bytes=%d inline_bytes=%d staged_bytes=%d)", len(staged), b.Len(), len(tail))
 		return b.String(), true
 	}

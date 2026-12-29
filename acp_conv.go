@@ -234,12 +234,16 @@ func (p *acpPlan) applyPromptLimit(text string, messages int, followUp bool, pat
 	if !followUp || len(paths) > 0 {
 		text = withStagedPreamble(text)
 	}
+	text, sanitized := sanitizeStagedPrompt(text)
 	path, err := writePromptFile(text)
 	if err != nil {
 		return "", pError("prompt_staging_failed", "failed to stage the oversized prompt: "+err.Error(), http.StatusInternalServerError)
 	}
 	p.staged = append(p.staged, path)
 	p.stagedBytes = len(text)
+	if sanitized > 0 {
+		log.Printf("cliproxy-antigravity: sanitized %d binary/control byte(s) in staged acp %s (model=%s)", sanitized, kind, p.opts.NativeModel)
+	}
 	log.Printf("cliproxy-antigravity: staged oversized acp %s (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", kind, len(text), limit, messages, tools, p.opts.NativeModel)
 	if followUp {
 		return followUpHandoffPrompt(path, text, tools > 0, paths...), nil

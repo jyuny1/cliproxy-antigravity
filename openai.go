@@ -414,6 +414,55 @@ func sweepStaleStagingDirs(base string) {
 	}
 }
 
+// sanitizeStagedPrompt replaces bytes that can cause agy's read_file to reject
+// a staged prompt as a binary file (NUL bytes, disallowed C0/DEL control
+// characters, and invalid UTF-8 sequences). Tab, LF, and CR are preserved so
+// line numbers and chunk offsets remain stable.
+func sanitizeStagedPrompt(prompt string) (string, int) {
+	for i := 0; i < len(prompt); {
+		b := prompt[i]
+		if b < utf8.RuneSelf {
+			if (b >= 0x20 && b != 0x7f) || b == '\t' || b == '\n' || b == '\r' {
+				i++
+				continue
+			}
+		} else {
+			r, size := utf8.DecodeRuneInString(prompt[i:])
+			if r != utf8.RuneError || size != 1 {
+				i += size
+				continue
+			}
+		}
+		var out strings.Builder
+		out.Grow(len(prompt))
+		out.WriteString(prompt[:i])
+		replaced := 0
+		for i < len(prompt) {
+			c := prompt[i]
+			if c < utf8.RuneSelf {
+				if (c >= 0x20 && c != 0x7f) || c == '\t' || c == '\n' || c == '\r' {
+					out.WriteByte(c)
+				} else {
+					out.WriteByte(' ')
+					replaced++
+				}
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(prompt[i:])
+			if r == utf8.RuneError && size == 1 {
+				out.WriteString("\uFFFD")
+				replaced++
+				i++
+				continue
+			}
+			out.WriteString(prompt[i : i+size])
+			i += size
+		}
+		return out.String(), replaced
+	}
+	return prompt, 0
+}
 // writePromptFile stages an oversized prompt in its own private directory and
 // returns the file path. The caller removes the directory when the turn ends.
 func writePromptFile(prompt string) (string, error) {
@@ -434,6 +483,7 @@ func writePromptFile(prompt string) (string, error) {
 		_ = os.RemoveAll(dir)
 		return "", err
 	}
+	prompt, _ = sanitizeStagedPrompt(prompt)
 	if _, err := file.WriteString(prompt); err != nil {
 		_ = file.Close()
 		_ = os.RemoveAll(dir)
