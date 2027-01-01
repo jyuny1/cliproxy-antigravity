@@ -38,6 +38,7 @@ func (p *acpPlan) hybridHandoff(prompt string, boundaries []int) (string, bool) 
 		if sanitized > 0 {
 			log.Printf("cliproxy-antigravity: sanitized %d binary/control byte(s) in hybrid staged prompt (model=%s)", sanitized, p.opts.NativeModel)
 		}
+		p.stagedLayout = newACPStagedLayout(tail)
 		log.Printf("cliproxy-antigravity: hybrid ACP replay (total_bytes=%d inline_bytes=%d staged_bytes=%d)", len(staged), b.Len(), len(tail))
 		return b.String(), true
 	}
