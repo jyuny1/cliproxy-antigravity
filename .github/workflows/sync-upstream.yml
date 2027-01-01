@@ -9,7 +9,7 @@ on:
       target_branch:
         description: "Target fork branch to merge upstream/main into"
         required: false
-        default: "feat/staged-prompt-usage-floor"
+        default: "main"
         type: string
 
 permissions:
@@ -25,7 +25,7 @@ jobs:
   sync-upstream:
     runs-on: ubuntu-latest
     env:
-      TARGET_BRANCH: ${{ inputs.target_branch || 'feat/staged-prompt-usage-floor' }}
+      TARGET_BRANCH: ${{ inputs.target_branch || 'main' }}
       SYNC_BRANCH: sync/upstream-merge
       UPSTREAM_REPO: https://github.com/adeebahmad01/cliproxy-antigravity.git
       GH_TOKEN: ${{ github.token }}
@@ -48,7 +48,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git remote add upstream "$UPSTREAM_REPO"
-          git fetch upstream main --tags
+          git fetch upstream main --no-tags
           git fetch origin "$TARGET_BRANCH"
 
           BEHIND="$(git rev-list --count "origin/$TARGET_BRANCH..upstream/main")"
@@ -58,7 +58,7 @@ jobs:
             exit 0
           fi
 
-          LATEST_TAG="$(git tag --list 'v*' --sort=-v:refname | head -n 1 || true)"
+          LATEST_TAG="$(git ls-remote --tags --refs "$UPSTREAM_REPO" 'v*' | awk -F/ '{print $NF}' | sort -V | tail -n 1 || true)"
           echo "latest_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
 
           git checkout -B "$SYNC_BRANCH" "origin/$TARGET_BRANCH"
