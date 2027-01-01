@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-
 	"unicode/utf8"
 )
 
@@ -463,6 +462,7 @@ func sanitizeStagedPrompt(prompt string) (string, int) {
 	}
 	return prompt, 0
 }
+
 // writePromptFile stages an oversized prompt in its own private directory and
 // returns the file path. The caller removes the directory when the turn ends.
 func writePromptFile(prompt string) (string, error) {
