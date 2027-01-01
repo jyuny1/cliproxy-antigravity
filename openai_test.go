@@ -2007,9 +2007,13 @@ func TestDecodeToolReplyShorthandParameterTags(t *testing.T) {
 </invoke>
 </function_calls>`
 
-	calls, ok, err := decodeToolReply(response, tools)
+	repaired, count := repairParameterTags(response, tools)
+	if count == 0 {
+		t.Fatalf("expected repairParameterTags to repair shorthand tags")
+	}
+	calls, ok, err := decodeToolReply(repaired, tools)
 	if err != nil || !ok || len(calls) != 2 {
-		t.Fatalf("expected 2 calls; ok=%v len=%d err=%v", ok, len(calls), err)
+		t.Fatalf("expected 2 calls after tag repair; ok=%v len=%d err=%v", ok, len(calls), err)
 	}
 	want := []string{
 		`{"cwd":"/home/pi/repo","limit":400,"offset":501,"path":"worker/src/a.ts"}`,
@@ -2030,15 +2034,19 @@ func TestDecodeToolReplyRejectsUnsafeShorthandParameterTags(t *testing.T) {
 		{"undeclared shorthand", `<parameter_seconds></parameter_seconds>`, "invalid_parameter_tag"},
 		{"unnamed parameter", `<parameter>/home/pi</parameter>`, "invalid_parameter_tag"},
 		{"duplicate via shorthand", `<parameter name="limit">10</parameter><limit>20</limit>`, "duplicate_parameter"},
-		{"unclosed shorthand", `<limit>400`, "missing_parameter_close"},
+		{"unclosed shorthand", `<limit>400`, "invalid_parameter_tag"},
 		{"wrong type shorthand", `<limit>not_a_number</limit>`, "invalid_parameter_value"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response := start + tc.params + end
-			if _, reason := parseToolCallsWithReason(response, tools, toolNamesFromSpecs(tools)); reason != tc.reason {
+			check := response
+			if fixed, n := repairParameterTags(response, tools); n > 0 {
+				check = fixed
+			}
+			if _, reason := parseToolCallsWithReason(check, tools, toolNamesFromSpecs(tools)); reason != tc.reason {
 				t.Fatalf("reason=%q, want %q", reason, tc.reason)
 			}
-			calls, ok, err := decodeToolReply(response, tools)
+			calls, ok, err := decodeToolReply(check, tools)
 			if len(calls) != 0 || ok || err == nil || asPluginError(err).Code != "invalid_tool_call" {
 				t.Fatalf("expected invalid_tool_call rejection; ok=%v len=%d err=%v", ok, len(calls), err)
 			}
@@ -2350,14 +2358,13 @@ func TestToolCallTrailingEdgeCasesAndLinearScaling(t *testing.T) {
 	})
 
 	t.Run("two function_calls wrappers back to back", func(t *testing.T) {
-		// Intended result: forward scanning stops at the closing tag right after
-		// the first wrapper's last valid invoke and strips the second wrapper as
-		// non-simulated trailing text, returning only the first wrapper's call.
+		// Trailing protocol markup (a second function_calls wrapper) is rejected
+		// rather than silently dropping the second call.
 		second := `<function_calls><invoke name="edit"><parameter name="change">{"text":"second"}</parameter></invoke></function_calls>`
 		for _, reply := range []string{valid + second, valid + "\n" + second} {
 			calls, ok, err := decodeToolReply(reply, tools)
-			if err != nil || !ok || len(calls) != 1 || calls[0].Function.Arguments != `{"change":{"text":"ok"}}` {
-				t.Fatalf("expected only first wrapper call for %q, got calls=%+v ok=%v err=%v", reply, calls, ok, err)
+			if ok || len(calls) != 0 || err == nil || asPluginError(err).Code != "invalid_tool_call" {
+				t.Fatalf("expected invalid_tool_call rejection for %q, got calls=%+v ok=%v err=%v", reply, calls, ok, err)
 			}
 		}
 	})

@@ -899,9 +899,8 @@ var toolCallWrappers = [...]struct{ open, close string }{
 }
 
 var (
-	invokePattern             = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
-	parameterPattern          = regexp.MustCompile(`^<parameter[ \t\r\n]+name[ \t\r\n]*=[ \t\r\n]*(?:"([^"<>]+)"|'([^'<>]+)')[ \t\r\n]*>`)
-	shorthandParameterPattern = regexp.MustCompile(`^<([A-Za-z_][A-Za-z0-9_-]*)"?\s*>`)
+	invokePattern    = regexp.MustCompile(`^<invoke name="([^"<>]+)"(?: id="[^"<>]*")?\s*>`)
+	parameterPattern = regexp.MustCompile(`^<parameter[ \t\r\n]+name[ \t\r\n]*=[ \t\r\n]*(?:"([^"<>]+)"|'([^'<>]+)')[ \t\r\n]*>`)
 )
 
 // parseToolCalls accepts only a complete leading wrapper, and validates the whole
@@ -1342,21 +1341,9 @@ func parseWrapperInvokes(rest, closeTag string, tools []json.RawMessage, names [
 		}
 		args := map[string]any{}
 		for !strings.HasPrefix(body, "</invoke>") {
-			shorthand := false
 			param := parameterPattern.FindStringSubmatch(body)
 			if param == nil && mixedCandidate {
 				param = mixedParameterPattern.FindStringSubmatch(body)
-			}
-			if param == nil && !mixedCandidate {
-				if short := shorthandParameterPattern.FindStringSubmatch(body); short != nil {
-					k := short[1]
-					if k != "invoke" && k != "parameter" && k != "function_calls" {
-						if _, declared := propertiesByTool[name][k]; declared {
-							param = short
-							shorthand = true
-						}
-					}
-				}
 			}
 			if param == nil {
 				// Log only structural categories, never model-generated names or values.
@@ -1393,43 +1380,22 @@ func parseWrapperInvokes(rest, closeTag string, tools []json.RawMessage, names [
 			valueStart := len(text) - len(body) + len(param[0])
 			paramClose := nextToolDelimiter(text, "</parameter>", valueStart, &nextParamClose)
 			paramOpen := nextStructuralParameterOpen(text, valueStart, paramClose, kinds, &nextParamOpen)
-			var recovered bool
-			var valueEnd, restStart int
-			if shorthand {
+			recovered := paramClose == len(text) || paramOpen < paramClose
+			valueEnd, restStart := paramClose, paramClose
+			if recovered && mixedCandidate {
+				return fail("missing_parameter_close", name, key, "")
+			}
+			if recovered {
+				// Use only the first boundary before the explicit close (or EOF).
+				// Do not look for a later boundary if validation fails.
 				invokeClose := nextToolDelimiter(text, "</invoke>", valueStart, &nextInvokeClose)
-				keyCloseTag := "</" + key + ">"
-				closePos, closeLen := len(text), 0
-				if idx := strings.Index(text[valueStart:], keyCloseTag); idx >= 0 {
-					closePos = valueStart + idx
-					closeLen = len(keyCloseTag)
-				}
-				if paramClose < closePos {
-					closePos = paramClose
-					closeLen = len("</parameter>")
-				}
-				if closeLen == 0 || closePos >= invokeClose || closePos >= paramOpen {
+				valueEnd = min(paramOpen, invokeClose)
+				if valueEnd >= paramClose {
 					return fail("missing_parameter_close", name, key, "")
 				}
-				valueEnd = closePos
-				restStart = closePos + closeLen
+				restStart = valueEnd
 			} else {
-				recovered = paramClose == len(text) || paramOpen < paramClose
-				valueEnd, restStart = paramClose, paramClose
-				if recovered && mixedCandidate {
-					return fail("missing_parameter_close", name, key, "")
-				}
-				if recovered {
-					// Use only the first boundary before the explicit close (or EOF).
-					// Do not look for a later boundary if validation fails.
-					invokeClose := nextToolDelimiter(text, "</invoke>", valueStart, &nextInvokeClose)
-					valueEnd = min(paramOpen, invokeClose)
-					if valueEnd >= paramClose {
-						return fail("missing_parameter_close", name, key, "")
-					}
-					restStart = valueEnd
-				} else {
-					restStart += len("</parameter>")
-				}
+				restStart += len("</parameter>")
 			}
 			body = strings.TrimLeftFunc(text[restStart:], unicode.IsSpace)
 			valueText := trimParameterLineBreaks(text[valueStart:valueEnd])
@@ -1472,7 +1438,7 @@ func parseWrapperInvokes(rest, closeTag string, tools []json.RawMessage, names [
 		i := len(calls)
 		calls = append(calls, openAIToolCall{Index: i, ID: fmt.Sprintf("call_%s_%d", newCallID(), i), Type: "function", Function: openAIFunctionCallDesc{Name: name, Arguments: string(raw)}})
 	}
-	if lastOpen || depth > 0 {
+	if lastOpen {
 		return fail("empty_block", "", "", "")
 	}
 	if len(calls) == 0 {

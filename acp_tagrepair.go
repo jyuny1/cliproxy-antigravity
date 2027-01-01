@@ -88,7 +88,7 @@ func repairParameterTags(response string, tools []json.RawMessage) (string, int)
 				}
 				open = m[0]
 			} else if m := shorthandParameterOpen.FindStringSubmatch(rest); m != nil {
-				key, open = m[1], m[0]
+				key, open, elementClose = m[1], m[0], "</"+m[1]+">"
 			} else if m := elementParameterOpen.FindStringSubmatch(rest); m != nil {
 				key, open, elementClose = m[1], m[0], "</"+m[1]+">"
 			}

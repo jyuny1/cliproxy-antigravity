@@ -360,8 +360,8 @@ func TestACPStrayInvokeAfterWrapper(t *testing.T) {
 	}{
 		{"stray invoke repaired", batch + "\n" + stray, batch, 2, 200, ""},
 		{"repair declined", batch + "\n" + stray, "STOP", 2, 422, ""},
-		{"plain prose stays text", batch + "\nThis is only a sample.", batch, 1, 200, "This is only a sample."},
-		{"inline code mention stays text", batch + "\nUse `<invoke>` only inside a wrapper.", batch, 1, 200, "Use `<invoke>` only inside a wrapper."},
+		{"plain prose trailing stripped", batch + "\nThis is only a sample.", batch, 1, 200, ""},
+		{"inline code mention trailing stripped", batch + "\nUse `<invoke>` only inside a wrapper.", batch, 1, 200, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useTempModelCache(t)
